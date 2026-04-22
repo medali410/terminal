@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 import 'services/api_service.dart';
+import 'utils/panne_display.dart';
 
 class MachineDetailPage extends StatefulWidget {
   final String machineId;
@@ -13,9 +14,10 @@ class MachineDetailPage extends StatefulWidget {
   State<MachineDetailPage> createState() => _MachineDetailPageState();
 }
 
-class _MachineDetailPageState extends State<MachineDetailPage> {
+class _MachineDetailPageState extends State<MachineDetailPage> with TickerProviderStateMixin {
   late io.Socket _socket;
   late String _machineId;
+  late AnimationController _pulseCtrl;
 
   double _thermal = 0;
   double _pressure = 0;
@@ -60,6 +62,7 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   @override
   void initState() {
     super.initState();
+    _pulseCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 700))..repeat(reverse: true);
     _machineId = _normalizeId(widget.machineId, widget.machineName);
     _zone = _machineId == 'MAC_HATHA'
         ? 'Zone A-01'
@@ -82,6 +85,42 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     if (value is num) return value.toDouble();
     if (value is String) return double.tryParse(value) ?? fallback;
     return fallback;
+  }
+
+  int _fallbackRiskFromSensors({
+    required double thermal,
+    required double pressure,
+    required double vibration,
+    required double power,
+  }) {
+    var score = 0.0;
+    if (thermal >= 85) {
+      score += 35;
+    } else if (thermal >= 70) {
+      score += 22;
+    } else if (thermal >= 60) {
+      score += 10;
+    }
+
+    if (pressure >= 6.0 || pressure <= 0.8) {
+      score += 25;
+    } else if (pressure >= 4.8 || pressure <= 1.2) {
+      score += 12;
+    }
+
+    if (vibration >= 8.0) {
+      score += 30;
+    } else if (vibration >= 4.0) {
+      score += 16;
+    }
+
+    if (power >= 6500) {
+      score += 20;
+    } else if (power >= 4500) {
+      score += 10;
+    }
+
+    return score.round().clamp(0, 100);
   }
 
   Future<void> _loadInitialTelemetry() async {
@@ -135,6 +174,14 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
         final value = _toDouble(probRaw, _iaProbPanne.toDouble());
         _iaProbPanne = value <= 1 ? (value * 100).round().clamp(0, 100) : value.round().clamp(0, 100);
         _iaSource = hasModelProb ? 'IA MODEL' : 'MQTT SCENARIO';
+      } else {
+        _iaProbPanne = _fallbackRiskFromSensors(
+          thermal: _thermal,
+          pressure: _pressure,
+          vibration: _vibration,
+          power: _power,
+        );
+        _iaSource = 'SENSOR FALLBACK';
       }
       _iaNiveau = (data['niveau'] ??
               (_iaProbPanne >= 70
@@ -149,6 +196,15 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
               fs?['scenarioLabel'] ??
               _iaPanneType)
           .toString();
+      if (_iaPanneType.toLowerCase().contains('erreur serveur ml') || _iaPanneType.trim().isEmpty || _iaPanneType == '—') {
+        if (_iaProbPanne >= 70) {
+          _iaPanneType = 'Risque élevé multi-capteurs';
+        } else if (_iaProbPanne >= 40) {
+          _iaPanneType = 'Anomalie capteurs (fallback)';
+        } else {
+          _iaPanneType = 'Fonctionnement nominal';
+        }
+      }
       final rulRaw = data['rul_estime'] ?? data['rul'];
       if (rulRaw != null) _iaRulEstime = _toDouble(rulRaw, _iaRulEstime ?? 0);
     });
@@ -173,7 +229,7 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   void _initSocket() {
-    _socket = io.io('http://localhost:3001', <String, dynamic>{
+    _socket = io.io(ApiService.socketBaseUrl, <String, dynamic>{
       'transports': ['websocket'],
       'autoConnect': true,
     });
@@ -191,9 +247,24 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
 
   @override
   void dispose() {
+    _pulseCtrl.dispose();
     _socket.dispose();
     super.dispose();
   }
+
+  PanneUiHints get _panneHints => computePanneUiHints(
+        probPanne: _iaProbPanne,
+        panneType: _iaPanneType,
+        scenarioLabel: _scenarioLabel,
+        scenarioExplanation: _scenarioExplanation,
+        thermal: _thermal,
+        pressure: _pressure,
+        vibration: _vibration,
+        power: _power,
+        magnetic: _magnetic,
+        infrared: _infrared,
+        ultrasonic: _ultrasonic,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -285,6 +356,7 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   Widget _headerSection() {
+    final hints = _panneHints;
     final iaColor = _iaProbPanne >= 70
         ? _error
         : (_iaProbPanne >= 40 ? const Color(0xFFFFD166) : _green);
@@ -307,59 +379,111 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
             ],
           ),
         ),
-        Container(
-          width: 260,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: _surfaceHigh.withOpacity(0.8),
-            borderRadius: BorderRadius.circular(12),
-            border: Border(left: BorderSide(color: iaColor, width: 3)),
-          ),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('RISQUE IA LIVE', style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _onSurfaceVariant, letterSpacing: 2)),
-            const SizedBox(height: 8),
-            Text('$_iaProbPanne %', style: GoogleFonts.inter(fontSize: 34, color: iaColor, fontWeight: FontWeight.w900)),
-            const SizedBox(height: 4),
-            Text('Niveau: $_iaNiveau • Type: $_iaPanneType', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _onSurfaceVariant)),
-            if (_iaRulEstime != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 3),
-                child: Text('RUL estimée: ${_iaRulEstime!.toStringAsFixed(1)}', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _onSurfaceVariant)),
-              ),
-            const SizedBox(height: 4),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        AnimatedBuilder(
+          animation: _pulseCtrl,
+          builder: (context, _) {
+            return Container(
+              width: 300,
+              padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: iaColor.withOpacity(0.12),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                'SOURCE: $_iaSource',
-                style: GoogleFonts.spaceGrotesk(
-                  fontSize: 8,
-                  letterSpacing: 1.0,
-                  fontWeight: FontWeight.w700,
-                  color: iaColor,
+                color: _surfaceHigh.withOpacity(0.8),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: hints.hasStress
+                      ? const Color(0xFFFFB4AB).withOpacity(0.45 + 0.4 * _pulseCtrl.value)
+                      : iaColor.withOpacity(0.35),
+                  width: hints.hasStress ? 2 : 1,
                 ),
+                boxShadow: hints.hasStress
+                    ? [
+                        BoxShadow(
+                          color: const Color(0xFFFFB4AB).withOpacity(0.2 * _pulseCtrl.value),
+                          blurRadius: 14,
+                        ),
+                      ]
+                    : null,
               ),
-            ),
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: (_iaProbPanne / 100).clamp(0.0, 1.0),
-                color: iaColor,
-                backgroundColor: _surfaceHighest,
-                minHeight: 4,
-              ),
-            ),
-          ]),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('RISQUE IA LIVE', style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _onSurfaceVariant, letterSpacing: 2)),
+                const SizedBox(height: 8),
+                Text('$_iaProbPanne %', style: GoogleFonts.inter(fontSize: 34, color: iaColor, fontWeight: FontWeight.w900)),
+                const SizedBox(height: 4),
+                Text('Niveau: $_iaNiveau', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _onSurfaceVariant)),
+                if (hints.typeLine.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      hints.typeLine,
+                      style: GoogleFonts.inter(fontSize: 10, fontWeight: FontWeight.w700, color: _onSurface),
+                    ),
+                  ),
+                if (hints.summaryLine.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      hints.summaryLine,
+                      style: GoogleFonts.inter(
+                        fontSize: 9.5,
+                        height: 1.3,
+                        color: hints.hasStress ? const Color(0xFFFFB4AB) : _onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                if (_scenarioExplanation.isNotEmpty && _scenarioExplanation != 'En attente de données…')
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      _scenarioExplanation,
+                      style: GoogleFonts.inter(fontSize: 9, height: 1.25, color: _onSurfaceVariant.withOpacity(0.95)),
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                if (_iaRulEstime != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Text('RUL estimée: ${_iaRulEstime!.toStringAsFixed(1)}', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _onSurfaceVariant)),
+                  ),
+                const SizedBox(height: 4),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: iaColor.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    'SOURCE: $_iaSource',
+                    style: GoogleFonts.spaceGrotesk(
+                      fontSize: 8,
+                      letterSpacing: 1.0,
+                      fontWeight: FontWeight.w700,
+                      color: iaColor,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: LinearProgressIndicator(
+                    value: (_iaProbPanne / 100).clamp(0.0, 1.0),
+                    color: iaColor,
+                    backgroundColor: _surfaceHighest,
+                    minHeight: 4,
+                  ),
+                ),
+              ]),
+            );
+          },
         ),
       ],
     );
   }
 
   Widget _metricsGrid(bool isDesktop) {
+    final hints = _panneHints;
     Color thermalColor = _thermal >= 75 ? _error : (_thermal >= 55 ? const Color(0xFFFFD166) : _green);
     Color pressureColor = _pressure >= 150 ? _error : (_pressure >= 130 ? const Color(0xFFFFD166) : _green);
     Color powerColor = _power >= 5500 ? _error : (_power >= 4200 ? const Color(0xFFFFD166) : _green);
@@ -368,13 +492,13 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     Color infraredColor = _infrared >= 75 ? _error : (_infrared >= 60 ? const Color(0xFFFFD166) : _green);
 
     final cards = <Widget>[
-      _metricCard('Thermal', '${_thermal.toStringAsFixed(1)} °C', Icons.thermostat, thermalColor),
-      _metricCard('Pressure', '${_pressure.toStringAsFixed(1)} bar', Icons.compress, pressureColor),
-      _metricCard('Power / Electricity', '${_power.toStringAsFixed(1)} kWh', Icons.bolt, powerColor),
-      _metricCard('Ultrasonic', '${_ultrasonic.toStringAsFixed(1)} cm', Icons.waves, ultrasonicColor),
-      _metricCard('Presence', _presence >= 0.5 ? 'DETECTED' : 'ABSENT', Icons.sensors, _presence >= 0.5 ? _green : _error),
-      _metricCard('Magnetic', '${_magnetic.toStringAsFixed(1)} mTesla', Icons.straighten, magneticColor),
-      _metricCard('Infrared', '${_infrared.toStringAsFixed(1)} W/m²', Icons.settings_input_antenna, infraredColor),
+      _metricCard('Thermal', 'thermal', '${_thermal.toStringAsFixed(1)} °C', Icons.thermostat, thermalColor, hints),
+      _metricCard('Pressure', 'pressure', '${_pressure.toStringAsFixed(1)} bar', Icons.compress, pressureColor, hints),
+      _metricCard('Power / Electricity', 'power', '${_power.toStringAsFixed(1)} kWh', Icons.bolt, powerColor, hints),
+      _metricCard('Ultrasonic', 'ultrasonic', '${_ultrasonic.toStringAsFixed(1)} cm', Icons.waves, ultrasonicColor, hints),
+      _metricCard('Presence', '', _presence >= 0.5 ? 'DETECTED' : 'ABSENT', Icons.sensors, _presence >= 0.5 ? _green : _error, hints),
+      _metricCard('Magnetic', 'magnetic', '${_magnetic.toStringAsFixed(1)} mTesla', Icons.straighten, magneticColor, hints),
+      _metricCard('Infrared', 'infrared', '${_infrared.toStringAsFixed(1)} W/m²', Icons.settings_input_antenna, infraredColor, hints),
     ];
     return GridView.count(
       shrinkWrap: true,
@@ -387,39 +511,63 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     );
   }
 
-  Widget _metricCard(String title, String value, IconData icon, Color accent) {
+  Widget _metricCard(String title, String highlightKey, String value, IconData icon, Color accent, PanneUiHints hints) {
     final isCritical = accent == _error;
     final isWarning = accent == const Color(0xFFFFD166);
     final status = isCritical ? 'CRITIQUE' : (isWarning ? 'SURVEILLANCE' : 'NORMAL');
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: _surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: accent.withOpacity(0.35)),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(
-          children: [
-            Icon(icon, size: 18, color: accent),
-            const SizedBox(width: 8),
-            Expanded(child: Text(title, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _onSurfaceVariant, letterSpacing: 1))),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: accent.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                status,
-                style: GoogleFonts.spaceGrotesk(fontSize: 8, color: accent, fontWeight: FontWeight.w700, letterSpacing: 1),
+    final stress = highlightKey.isNotEmpty && hints.highlightMetrics.contains(highlightKey);
+    return AnimatedBuilder(
+      animation: _pulseCtrl,
+      builder: (context, _) {
+        final pulseBorder = const Color(0xFFFF7B7B).withOpacity(0.5 + 0.45 * _pulseCtrl.value);
+        return Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: stress ? const Color(0xFFFF7B7B).withOpacity(0.08 + 0.1 * _pulseCtrl.value) : _surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: stress ? pulseBorder : accent.withOpacity(0.35), width: stress ? 2.5 : 1),
+            boxShadow: stress
+                ? [
+                    BoxShadow(color: const Color(0xFFFF7B7B).withOpacity(0.2 * _pulseCtrl.value), blurRadius: 10),
+                  ]
+                : null,
+          ),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(
+              children: [
+                Icon(icon, size: 18, color: stress ? const Color(0xFFFF7B7B) : accent),
+                const SizedBox(width: 8),
+                Expanded(child: Text(title, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _onSurfaceVariant, letterSpacing: 1))),
+                if (stress)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Text('PANNE', style: GoogleFonts.spaceGrotesk(fontSize: 7, color: pulseBorder, fontWeight: FontWeight.w800)),
+                  ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: accent.withOpacity(0.15),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    status,
+                    style: GoogleFonts.spaceGrotesk(fontSize: 8, color: accent, fontWeight: FontWeight.w700, letterSpacing: 1),
+                  ),
+                ),
+              ],
+            ),
+            const Spacer(),
+            Text(
+              value,
+              style: GoogleFonts.inter(
+                fontSize: 28,
+                color: stress ? const Color(0xFFFFB4AB) : _onSurface,
+                fontWeight: FontWeight.w900,
               ),
             ),
-          ],
-        ),
-        const Spacer(),
-        Text(value, style: GoogleFonts.inter(fontSize: 28, color: _onSurface, fontWeight: FontWeight.w900)),
-      ]),
+          ]),
+        );
+      },
     );
   }
 

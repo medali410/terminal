@@ -112,6 +112,18 @@ class ApiService {
     return 'http://127.0.0.1:$apiPort/api';
   }
 
+  /// Origine du serveur Node pour **Socket.IO** (même hôte/port que [baseUrl], sans `/api`).
+  static String get socketBaseUrl {
+    final u = baseUrl.trim();
+    if (u.endsWith('/api/')) {
+      return u.substring(0, u.length - 5);
+    }
+    if (u.endsWith('/api')) {
+      return u.substring(0, u.length - 4);
+    }
+    return u;
+  }
+
   static Never _throwApiError(http.Response response, String fallbackMessage) {
     Map<String, dynamic>? map;
     try {
@@ -359,6 +371,44 @@ class ApiService {
     );
   }
 
+  static Future<Map<String, dynamic>> maintenanceLogin(
+    String email,
+    String password,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/maintenance-login'),
+      headers: {'Content-Type': 'application/json'},
+      body: json.encode({'email': email, 'password': password}),
+    );
+    if (response.statusCode == 200) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    String? apiMsg;
+    try {
+      final decoded = json.decode(response.body);
+      if (decoded is Map) {
+        apiMsg = decoded['error']?.toString() ?? decoded['message']?.toString();
+      }
+    } catch (_) {}
+    final trimmed = apiMsg?.trim();
+    throw Exception(
+      (trimmed != null && trimmed.isNotEmpty)
+          ? trimmed
+          : 'Connexion maintenance refusée (${response.statusCode})',
+    );
+  }
+
+  static Future<Map<String, dynamic>> getMaintenanceWorkspace() async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/maintenance/workspace'),
+      headers: await jsonHeadersAuthorized(),
+    );
+    if (response.statusCode == 200) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Chargement espace maintenance impossible');
+  }
+
   // -------------------------
   // IA PREDICTION
   // -------------------------
@@ -482,6 +532,196 @@ class ApiService {
       return data.cast<Map<String, dynamic>>();
     }
     _throwApiError(response, 'Erreur chargement ordres de maintenance');
+  }
+
+  static Future<Map<String, dynamic>> createMaintenanceOrder(
+    Map<String, dynamic> body,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/maintenance-orders'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode(body),
+    );
+    if (response.statusCode == 201) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Création ordre maintenance refusée');
+  }
+
+  static Future<Map<String, dynamic>> updateMaintenanceOrder(
+    String id,
+    Map<String, dynamic> body,
+  ) async {
+    final response = await http.patch(
+      Uri.parse('$baseUrl/maintenance-orders/$id'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode(body),
+    );
+    if (response.statusCode == 200) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Mise à jour ordre maintenance refusée');
+  }
+
+  static Future<Map<String, dynamic>> updateMaintenanceOrderStatus(
+    String id,
+    String status, {
+    Map<String, dynamic>? extraPayload,
+  }) async {
+    final body = <String, dynamic>{'status': status, ...?extraPayload};
+    final response = await http.patch(
+      Uri.parse('$baseUrl/maintenance-orders/$id/status'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode(body),
+    );
+    if (response.statusCode == 200) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Changement de statut maintenance refusé');
+  }
+
+  static Future<Map<String, dynamic>> startMaintenanceControl(
+    String machineId,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/machines/$machineId/maintenance-control'),
+      headers: await jsonHeadersAuthorized(),
+    );
+    if (response.statusCode == 200) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Prise en charge maintenance refusée');
+  }
+
+  static Future<Map<String, dynamic>> finishMaintenanceControl(
+    String machineId,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/machines/$machineId/maintenance-control/finish'),
+      headers: await jsonHeadersAuthorized(),
+    );
+    if (response.statusCode == 200) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Fin de contrôle maintenance refusée');
+  }
+
+  static Future<List<Map<String, dynamic>>> getDiagnosticScenarios() async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/diagnostic-interventions/scenarios'),
+      headers: await jsonHeadersAuthorized(),
+    );
+    if (response.statusCode == 200) {
+      final List<dynamic> data = json.decode(response.body);
+      return data.cast<Map<String, dynamic>>();
+    }
+    _throwApiError(response, 'Chargement scénarios impossible');
+  }
+
+  static Future<List<Map<String, dynamic>>> getDiagnosticInterventions() async {
+    final response = await http.get(
+      Uri.parse('$baseUrl/diagnostic-interventions'),
+      headers: await jsonHeadersAuthorized(),
+    );
+    if (response.statusCode == 200) {
+      final List<dynamic> data = json.decode(response.body);
+      return data.cast<Map<String, dynamic>>();
+    }
+    _throwApiError(response, 'Chargement interventions diagnostic impossible');
+  }
+
+  static Future<Map<String, dynamic>> createDiagnosticIntervention(
+    Map<String, dynamic> body,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/diagnostic-interventions'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode(body),
+    );
+    if (response.statusCode == 201) {
+      return json.decode(response.body) as Map<String, dynamic>;
+    }
+    _throwApiError(response, 'Création intervention diagnostic refusée');
+  }
+
+  static Future<void> addDiagnosticMessage(
+    String interventionId,
+    String content, {
+    String? authorName,
+  }) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/diagnostic-interventions/$interventionId/messages'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode({
+        'content': content,
+        if (authorName != null && authorName.isNotEmpty) 'authorName': authorName,
+      }),
+    );
+    if (response.statusCode == 200) return;
+    _throwApiError(response, 'Envoi message diagnostic refusé');
+  }
+
+  static Future<void> addDiagnosticStep(
+    String interventionId,
+    Map<String, dynamic> body,
+  ) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/diagnostic-interventions/$interventionId/steps'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode(body),
+    );
+    if (response.statusCode == 200) return;
+    _throwApiError(response, 'Ajout étape diagnostic refusé');
+  }
+
+  static Future<void> markDiagnosticStepOk(
+    String interventionId,
+    String stepId, {
+    String? note,
+  }) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/diagnostic-interventions/$interventionId/steps/$stepId/ok'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode({'note': note ?? ''}),
+    );
+    if (response.statusCode == 200) return;
+    _throwApiError(response, 'Validation étape diagnostic refusée');
+  }
+
+  static Future<void> nextDiagnosticStep(String interventionId) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/diagnostic-interventions/$interventionId/next'),
+      headers: await jsonHeadersAuthorized(),
+    );
+    if (response.statusCode == 200) return;
+    _throwApiError(response, 'Passage étape suivante refusé');
+  }
+
+  static Future<void> setDiagnosticDecision(
+    String interventionId, {
+    required String finalDecision,
+    String? finalNote,
+  }) async {
+    final response = await http.patch(
+      Uri.parse('$baseUrl/diagnostic-interventions/$interventionId/decision'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode({
+        'finalDecision': finalDecision,
+        'finalNote': finalNote ?? '',
+      }),
+    );
+    if (response.statusCode == 200) return;
+    _throwApiError(response, 'Enregistrement décision finale refusé');
+  }
+
+  static Future<void> setDiagnosticStatus(String interventionId, String status) async {
+    final response = await http.patch(
+      Uri.parse('$baseUrl/diagnostic-interventions/$interventionId/status'),
+      headers: await jsonHeadersAuthorized(),
+      body: json.encode({'status': status}),
+    );
+    if (response.statusCode == 200) return;
+    _throwApiError(response, 'Changement statut diagnostic refusé');
   }
 
   static Future<List<Map<String, dynamic>>> getConcepteurs() async {

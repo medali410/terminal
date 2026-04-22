@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'add_concepteur_page.dart';
+import 'maintenance_agent_detail_page.dart';
 import 'add_maintenance_agent_page.dart';
 import 'add_technician_page.dart';
 import 'concepteur_detail_page.dart';
@@ -294,41 +295,15 @@ class _ProjectTeamPageState extends State<ProjectTeamPage> {
       return;
     }
     if (!mounted) return;
-    final name = (member['name'] ?? '—').toString();
-    final loc = (member['companyLine'] ?? member['companyId'] ?? '—').toString();
-    final maintenanceEditPayload = () {
-      final r = Map<String, dynamic>.from(raw);
-      final mid = (r['maintenanceAgentId'] ?? displayId).toString();
-      if (mid.isNotEmpty) r['maintenanceAgentId'] = mid;
-      return r;
-    }();
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: _surfaceLow,
-        title: Text(name, style: GoogleFonts.inter(color: _onSurface, fontWeight: FontWeight.bold)),
-        content: Text('ID: $displayId\nClient: $loc', style: GoogleFonts.spaceGrotesk(color: _onSurfaceVariant, fontSize: 13)),
-        actions: [
-          if (ApiService.isSuperAdmin) ...[
-            TextButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _openEditMaintenance(maintenanceEditPayload);
-              },
-              child: Text('Modifier', style: GoogleFonts.inter(color: _primaryContainer)),
-            ),
-            TextButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _confirmDeleteMaintenance(context, displayId, name);
-              },
-              child: Text('Supprimer', style: GoogleFonts.inter(color: _error)),
-            ),
-          ],
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Fermer')),
-        ],
+    final changed = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MaintenanceAgentDetailPage(member: member),
       ),
     );
+    if (changed == true && mounted) {
+      setState(_reload);
+    }
   }
 
   void _onAddMemberRole(String role) {

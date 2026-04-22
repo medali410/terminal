@@ -84,7 +84,7 @@ class _MessageEquipePageState extends State<MessageEquipePage> {
       if (mounted) setState(() {});
     } catch (_) {}
 
-    _socket = io.io('http://localhost:3001', <String, dynamic>{
+    _socket = io.io(ApiService.socketBaseUrl, <String, dynamic>{
       'transports': ['websocket'],
       'autoConnect': true,
     });

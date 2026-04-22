@@ -25,7 +25,7 @@ class _MaintenanceModulePageState extends State<MaintenanceModulePage> {
   static const _primary = Color(0xFFFF6E00);
   static const _secondary = Color(0xFF75D1FF);
 
-  int get _tabCount => ApiService.isSuperAdmin ? 3 : 2;
+  int get _tabCount => ApiService.isSuperAdmin ? 4 : 3;
 
   TabBar _tabBar() {
     return TabBar(
@@ -37,11 +37,13 @@ class _MaintenanceModulePageState extends State<MaintenanceModulePage> {
           ? const [
               Tab(text: 'ORDRES DE MAINTENANCE'),
               Tab(text: 'CONCEPTEURS'),
+              Tab(text: 'DIAGNOSTIC GUIDÉ'),
               Tab(text: 'PERSONNEL MAINT.'),
             ]
           : const [
               Tab(text: 'ORDRES DE MAINTENANCE'),
               Tab(text: 'CONCEPTEURS'),
+              Tab(text: 'DIAGNOSTIC GUIDÉ'),
             ],
     );
   }
@@ -64,6 +66,14 @@ class _MaintenanceModulePageState extends State<MaintenanceModulePage> {
         primary: _primary,
         secondary: _secondary,
         onRefresh: () => setState(() {}),
+      ),
+      _DiagnosticGuidedTab(
+        bg: _bg,
+        surface: _surface,
+        onSurface: _onSurface,
+        onVariant: _onVariant,
+        primary: _primary,
+        secondary: _secondary,
       ),
     ];
     if (ApiService.isSuperAdmin) {
@@ -659,6 +669,399 @@ class _MaintenancePersonnelTabState extends State<_MaintenancePersonnelTab> {
                 ),
               ),
             ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _DiagnosticGuidedTab extends StatefulWidget {
+  final Color bg;
+  final Color surface;
+  final Color onSurface;
+  final Color onVariant;
+  final Color primary;
+  final Color secondary;
+
+  const _DiagnosticGuidedTab({
+    required this.bg,
+    required this.surface,
+    required this.onSurface,
+    required this.onVariant,
+    required this.primary,
+    required this.secondary,
+  });
+
+  @override
+  State<_DiagnosticGuidedTab> createState() => _DiagnosticGuidedTabState();
+}
+
+class _DiagnosticGuidedTabState extends State<_DiagnosticGuidedTab> {
+  late Future<List<Map<String, dynamic>>> _future;
+  final _messageCtrl = TextEditingController();
+  final _newStepCtrl = TextEditingController();
+  Map<String, dynamic>? _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = ApiService.getDiagnosticInterventions();
+  }
+
+  @override
+  void dispose() {
+    _messageCtrl.dispose();
+    _newStepCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _reload({String? keepId}) async {
+    setState(() => _future = ApiService.getDiagnosticInterventions());
+    final rows = await _future;
+    if (!mounted) return;
+    if (keepId == null || keepId.isEmpty) {
+      setState(() => _selected = rows.isNotEmpty ? rows.first : null);
+      return;
+    }
+    final found = rows.where((r) => (r['id'] ?? '').toString() == keepId).toList();
+    setState(() => _selected = found.isNotEmpty ? found.first : (rows.isNotEmpty ? rows.first : null));
+  }
+
+  Future<void> _createIntervention() async {
+    final machineCtrl = TextEditingController();
+    final companyCtrl = TextEditingController();
+    final summaryCtrl = TextEditingController();
+    String scenarioType = 'SENSOR_COMM';
+    final scenarios = await ApiService.getDiagnosticScenarios().catchError((_) => <Map<String, dynamic>>[]);
+    if (scenarios.isNotEmpty) {
+      scenarioType = (scenarios.first['key'] ?? 'SENSOR_COMM').toString();
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Nouvelle intervention guidée', style: GoogleFonts.inter(fontWeight: FontWeight.w700)),
+        content: SizedBox(
+          width: 460,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(controller: machineCtrl, decoration: const InputDecoration(labelText: 'Machine ID')),
+              const SizedBox(height: 8),
+              TextField(controller: companyCtrl, decoration: const InputDecoration(labelText: 'Client / companyId')),
+              const SizedBox(height: 8),
+              DropdownButtonFormField<String>(
+                value: scenarioType,
+                items: (scenarios.isEmpty
+                        ? const [
+                            {'key': 'ELECTRICAL', 'label': 'Panne électrique'},
+                            {'key': 'THERMAL', 'label': 'Surchauffe thermique'},
+                            {'key': 'VIBRATION', 'label': 'Anomalie vibratoire'},
+                            {'key': 'PRESSURE', 'label': 'Anomalie pression/process'},
+                            {'key': 'SENSOR_COMM', 'label': 'Capteur / communication'},
+                          ]
+                        : scenarios)
+                    .map(
+                      (s) => DropdownMenuItem<String>(
+                        value: (s['key'] ?? '').toString(),
+                        child: Text((s['label'] ?? '').toString()),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (v) => scenarioType = v ?? scenarioType,
+                decoration: const InputDecoration(labelText: 'Scénario'),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: summaryCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(labelText: 'Résumé IA / valeurs'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annuler')),
+          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Créer')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      final created = await ApiService.createDiagnosticIntervention({
+        'machineId': machineCtrl.text.trim(),
+        'companyId': companyCtrl.text.trim(),
+        'scenarioType': scenarioType,
+        'summary': summaryCtrl.text.trim(),
+      });
+      await _reload(keepId: (created['id'] ?? '').toString());
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Création impossible: $e')));
+    }
+  }
+
+  Future<void> _sendMessage() async {
+    final id = (_selected?['id'] ?? '').toString();
+    final text = _messageCtrl.text.trim();
+    if (id.isEmpty || text.isEmpty) return;
+    try {
+      await ApiService.addDiagnosticMessage(id, text, authorName: 'Maintenance');
+      _messageCtrl.clear();
+      await _reload(keepId: id);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Message refusé: $e')));
+    }
+  }
+
+  Future<void> _addStep() async {
+    final id = (_selected?['id'] ?? '').toString();
+    final title = _newStepCtrl.text.trim();
+    if (id.isEmpty || title.isEmpty) return;
+    try {
+      await ApiService.addDiagnosticStep(id, {'title': title});
+      _newStepCtrl.clear();
+      await _reload(keepId: id);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ajout step refusé: $e')));
+    }
+  }
+
+  Future<void> _markStepOk(String stepId) async {
+    final id = (_selected?['id'] ?? '').toString();
+    if (id.isEmpty || stepId.isEmpty) return;
+    await ApiService.markDiagnosticStepOk(id, stepId);
+    await _reload(keepId: id);
+  }
+
+  Future<void> _nextStep() async {
+    final id = (_selected?['id'] ?? '').toString();
+    if (id.isEmpty) return;
+    await ApiService.nextDiagnosticStep(id);
+    await _reload(keepId: id);
+  }
+
+  Future<void> _setDecision(String decision) async {
+    final id = (_selected?['id'] ?? '').toString();
+    if (id.isEmpty) return;
+    await ApiService.setDiagnosticDecision(id, finalDecision: decision);
+    await _reload(keepId: id);
+  }
+
+  Future<void> _finish() async {
+    final id = (_selected?['id'] ?? '').toString();
+    if (id.isEmpty) return;
+    await ApiService.setDiagnosticStatus(id, 'DONE');
+    await _reload(keepId: id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: widget.bg,
+      child: FutureBuilder<List<Map<String, dynamic>>>(
+        future: _future,
+        builder: (context, snap) {
+          if (snap.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator(color: Color(0xFFFF6E00)));
+          }
+          if (snap.hasError) {
+            return Center(child: Text('${snap.error}', style: GoogleFonts.inter(color: widget.onVariant)));
+          }
+          final rows = snap.data ?? [];
+          final selectedId = (_selected?['id'] ?? '').toString();
+          if (_selected == null && rows.isNotEmpty) {
+            _selected = rows.first;
+          } else if (selectedId.isNotEmpty) {
+            final found = rows.where((r) => (r['id'] ?? '').toString() == selectedId).toList();
+            if (found.isNotEmpty) _selected = found.first;
+          }
+          final current = _selected;
+          final messages = ((current?['messages'] as List?) ?? const []).cast<dynamic>();
+          final steps = ((current?['steps'] as List?) ?? const []).cast<dynamic>();
+          final currentStepIndex = (current?['currentStepIndex'] as num?)?.toInt() ?? 0;
+
+          return Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 340,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      ElevatedButton.icon(
+                        onPressed: _createIntervention,
+                        icon: const Icon(Icons.add_task_rounded),
+                        label: const Text('Nouvelle intervention'),
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: ListView.separated(
+                          itemCount: rows.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 8),
+                          itemBuilder: (context, i) {
+                            final r = rows[i];
+                            final id = (r['id'] ?? '').toString();
+                            final active = id == (current?['id'] ?? '').toString();
+                            return Material(
+                              color: widget.surface,
+                              borderRadius: BorderRadius.circular(10),
+                              child: ListTile(
+                                onTap: () => setState(() => _selected = r),
+                                selected: active,
+                                selectedTileColor: widget.primary.withOpacity(0.15),
+                                title: Text(
+                                  '${(r['machineId'] ?? '').toString()} · ${(r['scenarioLabel'] ?? '').toString()}',
+                                  style: GoogleFonts.inter(color: widget.onSurface, fontSize: 13, fontWeight: FontWeight.w600),
+                                ),
+                                subtitle: Text(
+                                  (r['status'] ?? '').toString(),
+                                  style: GoogleFonts.spaceGrotesk(color: widget.onVariant, fontSize: 11),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: current == null
+                      ? Center(child: Text('Aucune intervention.', style: GoogleFonts.inter(color: widget.onVariant)))
+                      : Row(
+                          children: [
+                            Expanded(
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: widget.surface,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                padding: const EdgeInsets.all(12),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('Chat contrôle machine', style: GoogleFonts.inter(color: widget.onSurface, fontWeight: FontWeight.w700)),
+                                    const SizedBox(height: 8),
+                                    Expanded(
+                                      child: ListView.builder(
+                                        itemCount: messages.length,
+                                        itemBuilder: (_, i) {
+                                          final m = (messages[i] as Map).cast<String, dynamic>();
+                                          return Padding(
+                                            padding: const EdgeInsets.only(bottom: 6),
+                                            child: Text(
+                                              '[${(m['authorRole'] ?? '').toString()}] ${(m['content'] ?? '').toString()}',
+                                              style: GoogleFonts.spaceGrotesk(color: widget.onVariant, fontSize: 12),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: TextField(
+                                            controller: _messageCtrl,
+                                            decoration: const InputDecoration(hintText: 'Message...'),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        ElevatedButton(onPressed: _sendMessage, child: const Text('Envoyer')),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: widget.surface,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                padding: const EdgeInsets.all(12),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('Steps guidés', style: GoogleFonts.inter(color: widget.onSurface, fontWeight: FontWeight.w700)),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: TextField(
+                                            controller: _newStepCtrl,
+                                            decoration: const InputDecoration(hintText: 'Ajouter un step...'),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        OutlinedButton(onPressed: _addStep, child: const Text('Ajouter')),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Expanded(
+                                      child: ListView.builder(
+                                        itemCount: steps.length,
+                                        itemBuilder: (_, i) {
+                                          final s = (steps[i] as Map).cast<String, dynamic>();
+                                          final sid = (s['_id'] ?? '').toString();
+                                          final done = (s['status'] ?? '').toString().toUpperCase() == 'DONE';
+                                          final currentStep = i == currentStepIndex;
+                                          return Card(
+                                            color: currentStep ? widget.primary.withOpacity(0.15) : widget.bg.withOpacity(0.35),
+                                            child: ListTile(
+                                              title: Text(
+                                                'Step ${s['order']}: ${(s['title'] ?? '').toString()}',
+                                                style: GoogleFonts.inter(color: widget.onSurface, fontSize: 12, fontWeight: FontWeight.w600),
+                                              ),
+                                              subtitle: Text(
+                                                'Statut: ${(s['status'] ?? '').toString()}',
+                                                style: GoogleFonts.spaceGrotesk(color: widget.onVariant, fontSize: 11),
+                                              ),
+                                              trailing: done
+                                                  ? const Icon(Icons.check_circle, color: Color(0xFF81C784))
+                                                  : TextButton(
+                                                      onPressed: () => _markStepOk(sid),
+                                                      child: const Text('OK'),
+                                                    ),
+                                            ),
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        ElevatedButton(onPressed: _nextStep, child: const Text('Next')),
+                                        OutlinedButton(
+                                          onPressed: () => _setDecision('CAPTEUR_FAULT'),
+                                          child: const Text('Capteur défaillant'),
+                                        ),
+                                        OutlinedButton(
+                                          onPressed: () => _setDecision('REAL_MACHINE_FAULT'),
+                                          child: const Text('Vraie panne'),
+                                        ),
+                                        ElevatedButton(
+                                          onPressed: _finish,
+                                          child: const Text('Terminer'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                ),
+              ],
+            ),
           );
         },
       ),

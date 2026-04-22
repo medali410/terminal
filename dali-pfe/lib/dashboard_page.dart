@@ -9,6 +9,7 @@ import 'add_conception_page.dart';
 import 'add_concepteur_page.dart';
 import 'conception_list_page.dart';
 import 'add_maintenance_agent_page.dart';
+import 'maintenance_module_page.dart';
 import 'services/api_service.dart';
 
 // ─────────────────────────────────────────────────────────────
@@ -23,7 +24,7 @@ class DashboardPage extends StatefulWidget {
 
 class _DashboardPageState extends State<DashboardPage> {
   // 0 = overview | 1 = add client | 2 = clients | 3 = machines | 4 = équipe projet | 5 = add tech
-  // 6 = conception hub | 8 = add document conception | 9 = (libre) | 10 = add concepteur | 11 = add maintenance agent
+  // 6 = conception hub | 8 = add document conception | 9 = (libre) | 10 = add concepteur | 11 = add maintenance agent | 12 = diagnostic panne
   int _currentPage = 0;
   /// Cible du retour depuis [AddConcepteurPage] (4 = répertoire équipe, 6 = hub conception).
   int _concepteurEmbeddedReturnPage = 6;
@@ -34,6 +35,9 @@ class _DashboardPageState extends State<DashboardPage> {
   int _clientCount = 0;
   int _machineCount = 0;
   int _techCount = 0;
+  int _riskPct = 0;
+  int _stablePct = 100;
+  String _riskMode = 'Aucun risque majeur';
   bool _isLoadingCounts = true;
 
   @override
@@ -57,17 +61,139 @@ class _DashboardPageState extends State<DashboardPage> {
       final clients = await ApiService.getClients();
       final machines = await ApiService.getMachines();
       final techs = await ApiService.getTechnicians();
+      final riskData = await _computeRiskStats(machines);
       if (mounted) {
         setState(() {
           _clientCount = clients.length;
           _machineCount = machines.length;
           _techCount = techs.length;
+          _riskPct = riskData.riskPct;
+          _stablePct = riskData.stablePct;
+          _riskMode = riskData.riskMode;
           _isLoadingCounts = false;
         });
       }
     } catch (e) {
       if (mounted) setState(() => _isLoadingCounts = false);
     }
+  }
+
+  String _extractMachineId(Map<String, dynamic> m) {
+    return (m['id'] ?? m['machineId'] ?? m['_id'] ?? '').toString();
+  }
+
+  double _toDouble(dynamic v, [double fallback = 0]) {
+    if (v == null) return fallback;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString()) ?? fallback;
+  }
+
+  int _riskFromTelemetry(Map<String, dynamic>? latest) {
+    if (latest == null) return 0;
+    final metricsRaw = latest['metrics'];
+    Map<String, dynamic>? metrics;
+    if (metricsRaw is Map<String, dynamic>) {
+      metrics = metricsRaw;
+    } else if (metricsRaw is Map) {
+      metrics = Map<String, dynamic>.from(metricsRaw);
+    }
+
+    final direct = latest['prob_panne'] ?? latest['failureProbability'] ?? latest['panne_probability'] ?? latest['scenarioProbPanne'];
+    if (direct != null) {
+      final d = _toDouble(direct, 0);
+      return d <= 1 ? (d * 100).round().clamp(0, 100) : d.round().clamp(0, 100);
+    }
+
+    final t = _toDouble(latest['temperature'] ?? metrics?['thermal'], 0);
+    final p = _toDouble(latest['pressure'] ?? metrics?['pressure'], 0);
+    final v = _toDouble(latest['vibration'] ?? metrics?['vibration'], 0);
+    final power = _toDouble(latest['power'] ?? metrics?['power'], 0);
+
+    var score = 0.0;
+    if (t >= 85) {
+      score += 35;
+    } else if (t >= 70) {
+      score += 22;
+    } else if (t >= 60) {
+      score += 10;
+    }
+    if (p >= 6.0 || (p > 0 && p <= 0.8)) {
+      score += 25;
+    } else if (p >= 4.8 || (p > 0 && p <= 1.2)) {
+      score += 12;
+    }
+    if (v >= 8.0) {
+      score += 30;
+    } else if (v >= 4.0) {
+      score += 16;
+    }
+    if (power >= 6500) {
+      score += 20;
+    } else if (power >= 4500) {
+      score += 10;
+    }
+    return score.round().clamp(0, 100);
+  }
+
+  String _riskModeFromTelemetry(Map<String, dynamic>? latest) {
+    if (latest == null) return 'Inconnu';
+    final raw = (latest['panne_type'] ?? latest['scenarioLabel'] ?? latest['scenario_label'] ?? latest['ml_scenario'] ?? '').toString().trim();
+    if (raw.isNotEmpty && !raw.toLowerCase().contains('erreur serveur ml')) {
+      return raw;
+    }
+
+    final metricsRaw = latest['metrics'];
+    Map<String, dynamic>? metrics;
+    if (metricsRaw is Map<String, dynamic>) {
+      metrics = metricsRaw;
+    } else if (metricsRaw is Map) {
+      metrics = Map<String, dynamic>.from(metricsRaw);
+    }
+    final t = _toDouble(latest['temperature'] ?? metrics?['thermal'], 0);
+    final v = _toDouble(latest['vibration'] ?? metrics?['vibration'], 0);
+    final p = _toDouble(latest['pressure'] ?? metrics?['pressure'], 0);
+    final power = _toDouble(latest['power'] ?? metrics?['power'], 0);
+
+    if (power >= 5500 || p >= 6.0) return 'Risque électrique';
+    if (v >= 6.0) return 'Risque mécanique';
+    if (t >= 85) return 'Surchauffe';
+    return 'Aucun risque majeur';
+  }
+
+  Future<({int riskPct, int stablePct, String riskMode})> _computeRiskStats(List<Map<String, dynamic>> machines) async {
+    if (machines.isEmpty) return (riskPct: 0, stablePct: 100, riskMode: 'Aucun risque majeur');
+
+    final ids = machines.map(_extractMachineId).where((e) => e.isNotEmpty).toList();
+    if (ids.isEmpty) return (riskPct: 0, stablePct: 100, riskMode: 'Aucun risque majeur');
+
+    final latestList = await Future.wait(
+      ids.map((id) async {
+        try {
+          return await ApiService.getLatestTelemetry(id);
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+
+    var riskSum = 0;
+    var stableCount = 0;
+    var worstRisk = -1;
+    var worstMode = 'Aucun risque majeur';
+
+    for (final latest in latestList) {
+      final r = _riskFromTelemetry(latest);
+      riskSum += r;
+      if (r < 40) stableCount++;
+      if (r > worstRisk) {
+        worstRisk = r;
+        worstMode = _riskModeFromTelemetry(latest);
+      }
+    }
+
+    final avgRisk = (riskSum / latestList.length).round().clamp(0, 100);
+    final stablePct = ((stableCount * 100) / latestList.length).round().clamp(0, 100);
+    return (riskPct: avgRisk, stablePct: stablePct, riskMode: worstMode);
   }
 
   void _goTo(int page) {
@@ -213,6 +339,8 @@ class _DashboardPageState extends State<DashboardPage> {
                                                             _goTo(4);
                                                           },
                                                         )
+                                                      : _currentPage == 12
+                                                          ? const MaintenanceModulePage()
                                                   : SingleChildScrollView(
                                                           padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 24.0),
                                                           child: Column(
@@ -578,21 +706,21 @@ class _DashboardPageState extends State<DashboardPage> {
     return Column(
       children: [
         _MetricRow(
-            label: 'DISPONIBILITÉ',
-            value: '92% Uptime',
+            label: 'RISQUE MOYEN DE PANNE',
+            value: _isLoadingCounts ? '...' : '$_riskPct %',
             icon: Icons.check_circle,
-            color: const Color(0xFF66BB6A)),
+            color: _riskPct >= 70 ? const Color(0xFFFFB4AB) : (_riskPct >= 40 ? const Color(0xFFFFB692) : const Color(0xFF66BB6A))),
         const SizedBox(height: 16),
         _MetricRow(
-            label: 'ALERTES CRITIQUES',
-            value: '3 Actives',
-            icon: Icons.warning,
-            color: const Color(0xFFFFB4AB)),
+            label: 'MACHINES STABLES',
+            value: _isLoadingCounts ? '...' : '$_stablePct %',
+            icon: Icons.monitor_heart_outlined,
+            color: _stablePct >= 70 ? const Color(0xFF66BB6A) : (_stablePct >= 40 ? const Color(0xFFFFB692) : const Color(0xFFFFB4AB))),
         const SizedBox(height: 16),
         _MetricRow(
-            label: 'CONSOMMATION',
-            value: '247 kWh',
-            icon: Icons.bolt,
+            label: 'MODE DE RISQUE DOMINANT',
+            value: _isLoadingCounts ? '...' : _riskMode,
+            icon: Icons.warning_amber_rounded,
             color: const Color(0xFF75D1FF)),
         const SizedBox(height: 16),
         _MetricRow(
@@ -856,6 +984,11 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Widget _buildMobileBottomNav() {
+    final navPage = (_currentPage == 5 ||
+            _currentPage == 10 ||
+            _currentPage == 11)
+        ? 4
+        : _currentPage;
     return Container(
       height: 72,
       decoration: BoxDecoration(
@@ -864,11 +997,31 @@ class _DashboardPageState extends State<DashboardPage> {
       ),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: const [
-          _BottomNavItem(icon: Icons.account_tree, label: 'Assets', active: true),
-          _BottomNavItem(icon: Icons.warning, label: 'Alerts'),
-          _BottomNavItem(icon: Icons.groups, label: 'Team'),
-          _BottomNavItem(icon: Icons.precision_manufacturing, label: 'Design'),
+        children: [
+          _BottomNavItem(
+            icon: Icons.hub_outlined,
+            label: 'Accueil',
+            active: navPage == 0,
+            onTap: () => _goTo(0),
+          ),
+          _BottomNavItem(
+            icon: Icons.analytics_outlined,
+            label: 'Machines',
+            active: navPage == 3,
+            onTap: () => _goTo(3),
+          ),
+          _BottomNavItem(
+            icon: Icons.groups_outlined,
+            label: 'Équipe',
+            active: navPage == 4,
+            onTap: () => _goTo(4),
+          ),
+          _BottomNavItem(
+            icon: Icons.rule_folder_outlined,
+            label: 'Panne',
+            active: navPage == 12,
+            onTap: () => _goTo(12),
+          ),
         ],
       ),
     );
@@ -961,6 +1114,12 @@ class _SidebarContent extends StatelessWidget {
             label: 'MESSAGERIE',
             active: currentPage == 7,
             onTap: () => onNavigate(7),
+          ),
+          _SidebarMenuTile(
+            icon: Icons.rule_folder_outlined,
+            label: 'RÉGLAGE DE PANNE',
+            active: currentPage == 12,
+            onTap: () => onNavigate(12),
           ),
           const Spacer(),
           const Divider(color: Color(0xFF32324e), height: 1),
@@ -1788,25 +1947,38 @@ class _BottomNavItem extends StatelessWidget {
   final IconData icon;
   final String label;
   final bool active;
+  final VoidCallback onTap;
 
-  const _BottomNavItem({required this.icon, required this.label, this.active = false});
+  const _BottomNavItem({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(icon, color: active ? const Color(0xFFFF6E00) : const Color(0xFFE2BFB0).withOpacity(0.6), size: 24),
-        const SizedBox(height: 4),
-        Text(
-          label,
-          style: GoogleFonts.spaceGrotesk(
-            fontSize: 10,
-            fontWeight: active ? FontWeight.bold : FontWeight.normal,
-            color: active ? const Color(0xFFFF6E00) : const Color(0xFFE2BFB0).withOpacity(0.6),
-          ),
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: active ? const Color(0xFFFF6E00) : const Color(0xFFE2BFB0).withOpacity(0.6), size: 24),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              style: GoogleFonts.spaceGrotesk(
+                fontSize: 10,
+                fontWeight: active ? FontWeight.bold : FontWeight.normal,
+                color: active ? const Color(0xFFFF6E00) : const Color(0xFFE2BFB0).withOpacity(0.6),
+              ),
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 }

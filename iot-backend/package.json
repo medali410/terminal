@@ -13,11 +13,15 @@
     "seed:dev-concepteur": "node ensure_dev_concepteur.js",
     "seed:expresse": "node ensure_client_expresse.js",
     "test:mqtt:dzli": "node test_demo_panne.js MAC-1775750118162",
+    "demo:dzli-mqtt": "node test_demo_panne.js MAC-1775750118162 2500",
     "test:mqtt": "node test_demo_panne.js",
     "seed:dzli": "node ensure_machine_dzli_expresse.js",
     "test:mqtt:listen": "node mqtt_listen_test.js",
     "test:mqtt:listen:all": "node mqtt_listen_test.js all 60000",
-    "test:mqtt:self": "node mqtt_self_test.js"
+    "test:mqtt:self": "node mqtt_self_test.js",
+    "ml:train-tabular": "python ../modele_moteur_ia_inspect/train_tabular.py --csv ./ai4i2020.csv",
+    "ml:pick-examples": "python ../modele_moteur_ia_inspect/pick_predict_examples.py",
+    "ml:tabular-rebuild": "python ../modele_moteur_ia_inspect/train_tabular.py --csv ./ai4i2020.csv && python ../modele_moteur_ia_inspect/pick_predict_examples.py"
   },
   "keywords": [],
   "author": "",

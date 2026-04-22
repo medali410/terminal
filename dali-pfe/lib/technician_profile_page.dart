@@ -91,7 +91,7 @@ class _TechnicianProfilePageState extends State<TechnicianProfilePage> {
         ..addAll(history);
     } catch (_) {}
 
-    final socket = IO.io('http://localhost:3001', <String, dynamic>{
+    final socket = IO.io(ApiService.socketBaseUrl, <String, dynamic>{
       'transports': ['websocket'],
       'autoConnect': true,
     });

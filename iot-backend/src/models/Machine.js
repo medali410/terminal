@@ -38,6 +38,11 @@ const MachineSchema = new mongoose.Schema({
         enum: ['RUNNING', 'STOPPED', 'MAINTENANCE', 'normal'],
         default: 'STOPPED'
     },
+    maintenanceControlActive: { type: Boolean, default: false },
+    maintenanceControlBy: { type: String, default: '' },
+    maintenanceControlById: { type: String, default: '' },
+    maintenanceControlStartedAt: { type: Date, default: null },
+    maintenanceControlEndsAt: { type: Date, default: null },
     location: { type: String, required: false },
     lastMaintenance: { type: Date },
     companyId: { type: String, required: true },

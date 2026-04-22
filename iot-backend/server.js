@@ -73,7 +73,7 @@ function requireFleetManager(req, res, next) {
 /** Admin, technicien ou concepteur : actions terrain (arrêt moteur, ordres de maintenance ciblés). */
 function requireFieldOperator(req, res, next) {
     const r = req.auth?.role;
-    if (r === 'superadmin' || r === 'admin' || r === 'technician' || r === 'conception') {
+    if (r === 'superadmin' || r === 'admin' || r === 'technician' || r === 'conception' || r === 'maintenance') {
         return next();
     }
     return res.status(403).json({ error: 'Accès réservé aux opérateurs terrain' });
@@ -173,6 +173,17 @@ async function maintenanceOrdersFilterForAuth(auth) {
         const aliases = await buildCompanyAliasSet(String(c.companyId));
         return { companyId: { $in: Array.from(aliases) } };
     }
+    if (auth.role === 'maintenance') {
+        const m =
+            (await MaintenanceAgent.findById(String(auth.sub))) ||
+            (await MaintenanceAgent.findOne({ maintenanceAgentId: String(auth.sub) }));
+        if (!m?.clientId) return { _id: null };
+        const aliases = await buildCompanyAliasSet(String(m.clientId));
+        const machineIds = (m.machineIds || []).map(String);
+        const base = { companyId: { $in: Array.from(aliases) } };
+        if (machineIds.length === 0) return base;
+        return { ...base, machineId: { $in: machineIds } };
+    }
     return { _id: null };
 }
 
@@ -217,6 +228,21 @@ async function assertMaintenanceOrderCompanyAccess(req, res, companyIdStr) {
         }
         return true;
     }
+    if (auth.role === 'maintenance') {
+        const m =
+            (await MaintenanceAgent.findById(String(auth.sub))) ||
+            (await MaintenanceAgent.findOne({ maintenanceAgentId: String(auth.sub) }));
+        if (!m || !m.clientId) {
+            res.status(403).json({ error: 'Compte maintenance invalide' });
+            return false;
+        }
+        const aliases = await buildCompanyAliasSet(String(m.clientId));
+        if (!aliases.has(String(companyIdStr))) {
+            res.status(403).json({ error: 'Accès refusé pour ce client' });
+            return false;
+        }
+        return true;
+    }
     res.status(403).json({ error: 'Accès refusé' });
     return false;
 }
@@ -246,6 +272,7 @@ const Conception = require('./src/models/Conception');
 const Concepteur = require('./src/models/Concepteur');
 const MaintenanceOrder = require('./src/models/MaintenanceOrder');
 const MaintenanceAgent = require('./src/models/MaintenanceAgent');
+const DiagnosticIntervention = require('./src/models/DiagnosticIntervention');
 const scenarioService = require('./src/services/scenarioService');
 
 async function applyTechDeltaToOwner(companyId, delta) {
@@ -1377,6 +1404,84 @@ app.post('/api/predict', async function (req, res) {
 // ROUTES: AUTH & CLIENTS (Transition MongoDB)
 // ============================================================
 
+function computeMaintenanceLevel(probPanne, machineStatus = '') {
+    const status = String(machineStatus || '').toUpperCase();
+    if (status === 'STOPPED') {
+        return {
+            level: 'DANGER',
+            color: 'RED',
+            recommendation: 'Machine arrêtée: intervention immédiate requise',
+        };
+    }
+    if (status === 'RUNNING') {
+        return {
+            level: 'NORMAL',
+            color: 'GREEN',
+            recommendation: 'Machine en marche: surveillance continue',
+        };
+    }
+
+    const p = Number(probPanne || 0);
+    if (p >= 75) {
+        return {
+            level: 'DANGER',
+            color: 'RED',
+            recommendation: 'Intervention immédiate recommandée',
+        };
+    }
+    if (p >= 40) {
+        return {
+            level: 'RISQUE',
+            color: 'ORANGE',
+            recommendation: 'Planifier une intervention préventive',
+        };
+    }
+    return {
+        level: 'NORMAL',
+        color: 'GREEN',
+        recommendation: 'Continuer la surveillance',
+    };
+}
+
+app.post('/api/maintenance-login', async (req, res) => {
+    try {
+        const emailRaw = (req.body?.email || '').toString().trim().toLowerCase();
+        const password = String(req.body?.password || '');
+        if (!emailRaw || !password) {
+            return res.status(400).json({ error: 'Email et mot de passe requis' });
+        }
+
+        const agent = await MaintenanceAgent.findOne({ email: emailRaw });
+        if (!agent) {
+            return res.status(401).json({ message: 'Identifiants invalides' });
+        }
+        const ok = await verifyClientPassword(password, agent.password);
+        if (!ok) {
+            return res.status(401).json({ message: 'Identifiants invalides' });
+        }
+        if (agent.password && !agent.password.startsWith('$2')) {
+            bcrypt.hash(password, 10).then((hash) => {
+                MaintenanceAgent.updateOne({ _id: agent._id }, { $set: { password: hash } }).catch(() => {});
+            });
+        }
+
+        const out = agent.toObject({ virtuals: true });
+        out.id = String(agent._id);
+        delete out._id;
+        delete out.__v;
+        delete out.password;
+        out.role = 'maintenance';
+        out.token = signAuthToken({
+            sub: String(agent._id),
+            role: 'maintenance',
+            companyId: String(agent.clientId || ''),
+        });
+        return res.json(out);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
 app.post('/api/login', async (req, res) => {
     const { email, password } = req.body;
     try {
@@ -1433,10 +1538,15 @@ app.post('/api/login', async (req, res) => {
             }
             const responseData = serializeConcepteurUser(concepteur);
             responseData.machineIds = concepteur.machineIds || [];
+            const emailNormC = concepteur.email ? String(concepteur.email).toLowerCase().trim() : '';
+            const userNormC = concepteur.username ? String(concepteur.username).trim() : '';
             responseData.token = signAuthToken({
                 sub: concepteur._id.toString(),
                 role: 'conception',
                 companyId: concepteur.companyId ? String(concepteur.companyId) : undefined,
+                /** Repli /api/conception/workspace si sub ne matche plus (token ancien, reset DB). */
+                cMail: emailNormC || undefined,
+                cUser: userNormC || undefined,
             });
             return res.json(responseData);
         }
@@ -1451,6 +1561,12 @@ app.post('/api/login', async (req, res) => {
         let technician = await Technician.findOne({ email: emailNorm });
         if (!technician && emailTrim) {
             technician = await Technician.findOne({
+                email: new RegExp(`^${escapeRegExp(emailTrim)}$`, 'i')
+            });
+        }
+        let maintenanceAgent = await MaintenanceAgent.findOne({ email: emailNorm });
+        if (!maintenanceAgent && emailTrim) {
+            maintenanceAgent = await MaintenanceAgent.findOne({
                 email: new RegExp(`^${escapeRegExp(emailTrim)}$`, 'i')
             });
         }
@@ -1502,7 +1618,32 @@ app.post('/api/login', async (req, res) => {
             }
         }
 
-        if (client || technician) {
+        if (maintenanceAgent) {
+            const okM = await verifyClientPassword(password, maintenanceAgent.password);
+            if (okM) {
+                if (maintenanceAgent.password && !maintenanceAgent.password.startsWith('$2')) {
+                    bcrypt.hash(password, 10).then((hash) => {
+                        MaintenanceAgent.updateOne({ _id: maintenanceAgent._id }, { $set: { password: hash } }).catch(() => {});
+                    });
+                }
+                const responseData = maintenanceAgent.toJSON();
+                responseData.role = 'maintenance';
+                responseData.maintenanceAgentId = maintenanceAgent.maintenanceAgentId;
+                responseData.id = maintenanceAgent.maintenanceAgentId || maintenanceAgent._id.toString();
+                responseData.name = `${maintenanceAgent.firstName || ''} ${maintenanceAgent.lastName || ''}`.trim();
+                responseData.email = maintenanceAgent.email;
+                responseData.companyId = maintenanceAgent.clientId;
+                responseData.machineIds = maintenanceAgent.machineIds || [];
+                responseData.token = signAuthToken({
+                    sub: String(maintenanceAgent._id),
+                    role: 'maintenance',
+                    companyId: maintenanceAgent.clientId ? String(maintenanceAgent.clientId) : undefined,
+                });
+                return res.json(responseData);
+            }
+        }
+
+        if (client || technician || maintenanceAgent) {
             return res.status(401).json({ message: 'Identifiants invalides' });
         }
 
@@ -1512,11 +1653,222 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
+app.get('/api/maintenance/workspace', requireAuth, async (req, res) => {
+    try {
+        if (req.auth.role !== 'maintenance') {
+            return res.status(403).json({ error: 'Accès réservé au compte maintenance' });
+        }
+        const agent =
+            (await MaintenanceAgent.findById(String(req.auth.sub)).lean()) ||
+            (await MaintenanceAgent.findOne({ maintenanceAgentId: String(req.auth.sub) }).lean());
+        if (!agent) {
+            return res.status(404).json({ error: 'Compte maintenance introuvable' });
+        }
+
+        const machineIds = (agent.machineIds || []).map(String);
+        let machineDocs = [];
+        if (machineIds.length > 0) {
+            machineDocs = await Machine.find({ _id: { $in: machineIds } })
+                .select('_id name companyId status maintenanceControlActive maintenanceControlBy maintenanceControlStartedAt maintenanceControlEndsAt')
+                .lean();
+        } else if (agent.clientId) {
+            machineDocs = await Machine.find({ companyId: String(agent.clientId) })
+                .select('_id name companyId status maintenanceControlActive maintenanceControlBy maintenanceControlStartedAt maintenanceControlEndsAt')
+                .lean();
+        }
+
+        const rows = [];
+        for (const m of machineDocs) {
+            const mid = String(m._id);
+            const last = await Telemetry.findOne({ machineId: mid }).sort({ createdAt: -1 }).lean();
+            const scenarioProb = Number(last?.failureScenario?.scenarioProbPanne || 0);
+            const probPanne = Math.max(0, Math.min(100, scenarioProb));
+            const lvl = computeMaintenanceLevel(probPanne, m.status);
+            rows.push({
+                machineId: mid,
+                machineName: m.name || mid,
+                companyId: String(m.companyId || ''),
+                status: String(m.status || ''),
+                probPanne,
+                level: lvl.level,
+                color: lvl.color,
+                recommendation: lvl.recommendation,
+                maintenanceControlActive: Boolean(m.maintenanceControlActive),
+                maintenanceControlBy: String(m.maintenanceControlBy || ''),
+                maintenanceControlStartedAt: m.maintenanceControlStartedAt || null,
+                maintenanceControlEndsAt: m.maintenanceControlEndsAt || null,
+                updatedAt: last?.createdAt || null,
+                metrics: last?.metrics || {},
+                failureScenario: last?.failureScenario || null,
+            });
+        }
+        rows.sort((a, b) => Number(b.probPanne || 0) - Number(a.probPanne || 0));
+
+        return res.json({
+            agent: {
+                id: String(agent._id),
+                maintenanceAgentId: agent.maintenanceAgentId || '',
+                firstName: agent.firstName || '',
+                lastName: agent.lastName || '',
+                fullName: `${agent.firstName || ''} ${agent.lastName || ''}`.trim(),
+                email: agent.email || '',
+                clientId: String(agent.clientId || ''),
+            },
+            machines: rows,
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/machines/:id/maintenance-control', requireAuth, async (req, res) => {
+    try {
+        if (req.auth?.role !== 'maintenance') {
+            return res.status(403).json({ error: 'Action réservée au compte maintenance' });
+        }
+
+        const machineId = String(req.params.id || '').trim();
+        if (!machineId) {
+            return res.status(400).json({ error: 'machineId requis' });
+        }
+
+        const agent =
+            (await MaintenanceAgent.findById(String(req.auth.sub)).lean()) ||
+            (await MaintenanceAgent.findOne({ maintenanceAgentId: String(req.auth.sub) }).lean());
+        if (!agent) {
+            return res.status(404).json({ error: 'Compte maintenance introuvable' });
+        }
+
+        const machine = await Machine.findById(machineId);
+        if (!machine) {
+            return res.status(404).json({ error: 'Machine non trouvée' });
+        }
+
+        const aliases = await buildCompanyAliasSet(String(agent.clientId || ''));
+        if (!aliases.has(String(machine.companyId || ''))) {
+            return res.status(403).json({ error: 'Machine hors périmètre de ce compte maintenance' });
+        }
+
+        const assignedIds = (agent.machineIds || []).map(String);
+        if (assignedIds.length > 0 && !assignedIds.includes(machineId)) {
+            return res.status(403).json({ error: 'Machine non assignée à ce compte maintenance' });
+        }
+
+        const now = new Date();
+        const fullName = `${agent.firstName || ''} ${agent.lastName || ''}`.trim() || 'Maintenance Agent';
+
+        machine.maintenanceControlActive = true;
+        machine.maintenanceControlBy = fullName;
+        machine.maintenanceControlById = String(agent.maintenanceAgentId || agent._id || '');
+        machine.maintenanceControlStartedAt = now;
+        machine.maintenanceControlEndsAt = null;
+        await machine.save();
+
+        return res.json({
+            machineId,
+            maintenanceControlActive: true,
+            maintenanceControlBy: machine.maintenanceControlBy,
+            maintenanceControlStartedAt: machine.maintenanceControlStartedAt,
+            maintenanceControlEndsAt: machine.maintenanceControlEndsAt,
+            message: 'Prise en charge maintenance enregistrée',
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/machines/:id/maintenance-control/finish', requireAuth, async (req, res) => {
+    try {
+        if (req.auth?.role !== 'maintenance') {
+            return res.status(403).json({ error: 'Action réservée au compte maintenance' });
+        }
+
+        const machineId = String(req.params.id || '').trim();
+        if (!machineId) {
+            return res.status(400).json({ error: 'machineId requis' });
+        }
+
+        const agent =
+            (await MaintenanceAgent.findById(String(req.auth.sub)).lean()) ||
+            (await MaintenanceAgent.findOne({ maintenanceAgentId: String(req.auth.sub) }).lean());
+        if (!agent) {
+            return res.status(404).json({ error: 'Compte maintenance introuvable' });
+        }
+
+        const machine = await Machine.findById(machineId);
+        if (!machine) {
+            return res.status(404).json({ error: 'Machine non trouvée' });
+        }
+
+        const aliases = await buildCompanyAliasSet(String(agent.clientId || ''));
+        if (!aliases.has(String(machine.companyId || ''))) {
+            return res.status(403).json({ error: 'Machine hors périmètre de ce compte maintenance' });
+        }
+
+        machine.maintenanceControlActive = false;
+        machine.maintenanceControlBy = '';
+        machine.maintenanceControlById = '';
+        machine.maintenanceControlStartedAt = null;
+        machine.maintenanceControlEndsAt = null;
+        await machine.save();
+
+        return res.json({
+            machineId,
+            maintenanceControlActive: false,
+            message: 'Contrôle maintenance terminé',
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
 // ============================================================
 // ROUTES: CONCEPTIONS (documents CAO / schémas)
 // ============================================================
 
 const CONCEPTION_DOC_TYPES = new Set(['Plan mécanique', 'Schéma électrique', 'Rapport technique', 'Manuel maintenance']);
+const DIAGNOSTIC_SCENARIOS = {
+    ELECTRICAL: {
+        label: 'Panne électrique',
+        steps: [
+            'Contrôler capteurs puissance et température',
+            'Vérifier courant et connexions armoire',
+            'Confirmer défaut électrique réel ou capteur',
+        ],
+    },
+    THERMAL: {
+        label: 'Surchauffe thermique',
+        steps: [
+            'Contrôler capteurs température (principal + redondance)',
+            'Vérifier ventilation / refroidissement',
+            'Valider surcharge ou défaut capteur',
+        ],
+    },
+    VIBRATION: {
+        label: 'Anomalie vibratoire',
+        steps: [
+            'Contrôler capteur vibration et fixation',
+            'Vérifier alignement / roulements',
+            'Décider défaut mécanique réel ou capteur',
+        ],
+    },
+    PRESSURE: {
+        label: 'Anomalie pression/process',
+        steps: [
+            'Vérifier capteur pression et câblage',
+            'Contrôler fuite/obstruction du circuit',
+            'Valider origine process ou défaut capteur',
+        ],
+    },
+    SENSOR_COMM: {
+        label: 'Capteur / communication',
+        steps: [
+            'Contrôler alimentation et communication capteur',
+            'Tester cohérence des valeurs remontées',
+            'Recaler ou remplacer capteur si nécessaire',
+        ],
+    },
+};
 
 app.get('/api/conceptions', requireAuth, requireFleetManager, async (req, res) => {
     try {
@@ -1641,6 +1993,8 @@ app.post('/api/maintenance-orders', requireAuth, requireFieldOperator, async (re
         if (!body.machineId || !body.companyId || !body.description) {
             return res.status(400).json({ error: 'machineId, companyId et description sont obligatoires' });
         }
+        const typeNorm = String(body.type || 'CORRECTIVE').trim().toUpperCase();
+        body.type = typeNorm || 'CORRECTIVE';
         if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(body.companyId)))) return;
         const order = new MaintenanceOrder(body);
         await order.save();
@@ -1651,6 +2005,281 @@ app.post('/api/maintenance-orders', requireAuth, requireFieldOperator, async (re
         res.status(201).json(o);
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+app.patch('/api/maintenance-orders/:id', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) return res.status(400).json({ error: 'id requis' });
+        const doc = await MaintenanceOrder.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Ordre maintenance introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+
+        const body = req.body || {};
+        if (body.description != null) doc.description = String(body.description || '').trim();
+        if (body.technicianId != null) doc.technicianId = String(body.technicianId || '').trim();
+        if (body.priority != null) doc.priority = String(body.priority || 'MEDIUM').trim().toUpperCase();
+        if (body.rootCause != null) doc.rootCause = String(body.rootCause || '').trim();
+        if (body.actionTaken != null) doc.actionTaken = String(body.actionTaken || '').trim();
+        if (body.closeNote != null) doc.closeNote = String(body.closeNote || '').trim();
+        if (body.downtimeMinutes != null) {
+            const n = Number(body.downtimeMinutes);
+            doc.downtimeMinutes = Number.isFinite(n) && n >= 0 ? n : null;
+        }
+        await doc.save();
+
+        const o = doc.toObject({ virtuals: true });
+        o.id = String(doc._id);
+        delete o._id;
+        delete o.__v;
+        return res.json(o);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.patch('/api/maintenance-orders/:id/status', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const next = String(req.body?.status || '').trim().toUpperCase();
+        if (!id || !next) return res.status(400).json({ error: 'id et status requis' });
+        if (!['PENDING', 'IN_PROGRESS', 'COMPLETED'].includes(next)) {
+            return res.status(400).json({ error: 'status invalide' });
+        }
+
+        const doc = await MaintenanceOrder.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Ordre maintenance introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+
+        if (req.body?.rootCause != null) doc.rootCause = String(req.body.rootCause || '').trim();
+        if (req.body?.actionTaken != null) doc.actionTaken = String(req.body.actionTaken || '').trim();
+        if (req.body?.closeNote != null) doc.closeNote = String(req.body.closeNote || '').trim();
+        if (req.body?.downtimeMinutes != null) {
+            const n = Number(req.body.downtimeMinutes);
+            doc.downtimeMinutes = Number.isFinite(n) && n >= 0 ? n : null;
+        }
+
+        if (next === 'IN_PROGRESS' && !doc.startedAt) {
+            doc.startedAt = new Date();
+        }
+        if (next === 'COMPLETED') {
+            if (!String(doc.rootCause || '').trim() || !String(doc.actionTaken || '').trim()) {
+                return res.status(400).json({ error: 'rootCause et actionTaken requis pour clôturer' });
+            }
+            doc.closedAt = new Date();
+        }
+        if (next !== 'COMPLETED') {
+            doc.closedAt = null;
+        }
+        doc.status = next;
+        await doc.save();
+
+        const o = doc.toObject({ virtuals: true });
+        o.id = String(doc._id);
+        delete o._id;
+        delete o.__v;
+        return res.json(o);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/diagnostic-interventions/scenarios', requireAuth, requireFieldOperator, async (req, res) => {
+    const out = Object.entries(DIAGNOSTIC_SCENARIOS).map(([key, value]) => ({
+        key,
+        label: value.label,
+        steps: value.steps,
+    }));
+    return res.json(out);
+});
+
+app.get('/api/diagnostic-interventions', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const filter = await maintenanceOrdersFilterForAuth(req.auth);
+        if (req.query?.status) {
+            filter.status = String(req.query.status).toUpperCase();
+        }
+        const docs = await DiagnosticIntervention.find(filter).sort({ updatedAt: -1 }).lean();
+        const out = docs.map((d) => {
+            const x = { ...d, id: String(d._id) };
+            delete x._id;
+            delete x.__v;
+            return x;
+        });
+        res.set('Cache-Control', 'no-store');
+        return res.json(out);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/diagnostic-interventions', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const machineId = String(req.body?.machineId || '').trim();
+        const companyId = String(req.body?.companyId || '').trim();
+        const scenarioType = String(req.body?.scenarioType || 'SENSOR_COMM').trim().toUpperCase();
+        const summary = String(req.body?.summary || '').trim();
+        const technicianId = String(req.body?.technicianId || '').trim();
+        const technicianName = String(req.body?.technicianName || '').trim();
+        if (!machineId || !companyId) {
+            return res.status(400).json({ error: 'machineId et companyId requis' });
+        }
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, companyId))) return;
+        const scenario = DIAGNOSTIC_SCENARIOS[scenarioType] || DIAGNOSTIC_SCENARIOS.SENSOR_COMM;
+        const steps = scenario.steps.map((title, i) => ({
+            order: i + 1,
+            title,
+            details: '',
+            status: 'PENDING',
+        }));
+        const doc = new DiagnosticIntervention({
+            machineId,
+            companyId,
+            scenarioType,
+            scenarioLabel: scenario.label,
+            summary,
+            createdById: String(req.auth?.sub || ''),
+            createdByRole: String(req.auth?.role || ''),
+            createdByName: String(req.body?.createdByName || req.auth?.role || ''),
+            technicianId,
+            technicianName,
+            status: 'OPEN',
+            currentStepIndex: 0,
+            steps,
+            messages: [],
+        });
+        await doc.save();
+        const out = doc.toObject({ virtuals: true });
+        out.id = String(doc._id);
+        delete out._id;
+        delete out.__v;
+        return res.status(201).json(out);
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/diagnostic-interventions/:id/messages', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const content = String(req.body?.content || '').trim();
+        if (!id || !content) return res.status(400).json({ error: 'id et content requis' });
+        const doc = await DiagnosticIntervention.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Intervention introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+        doc.messages.push({
+            authorId: String(req.auth?.sub || ''),
+            authorRole: String(req.auth?.role || ''),
+            authorName: String(req.body?.authorName || req.auth?.role || ''),
+            content,
+            messageType: 'TEXT',
+        });
+        await doc.save();
+        return res.json({ ok: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/diagnostic-interventions/:id/steps', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const title = String(req.body?.title || '').trim();
+        const details = String(req.body?.details || '').trim();
+        if (!id || !title) return res.status(400).json({ error: 'id et title requis' });
+        const doc = await DiagnosticIntervention.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Intervention introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+        doc.steps.push({
+            order: doc.steps.length + 1,
+            title,
+            details,
+            status: 'PENDING',
+        });
+        await doc.save();
+        return res.json({ ok: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/diagnostic-interventions/:id/steps/:stepId/ok', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const stepId = String(req.params.stepId || '').trim();
+        const note = String(req.body?.note || '').trim();
+        const doc = await DiagnosticIntervention.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Intervention introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+        const step = doc.steps.id(stepId);
+        if (!step) return res.status(404).json({ error: 'Step introuvable' });
+        step.status = 'DONE';
+        step.doneById = String(req.auth?.sub || '');
+        step.doneByRole = String(req.auth?.role || '');
+        step.doneAt = new Date();
+        step.note = note;
+        doc.status = 'IN_PROGRESS';
+        await doc.save();
+        return res.json({ ok: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/diagnostic-interventions/:id/next', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const doc = await DiagnosticIntervention.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Intervention introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+        const maxIndex = Math.max(0, doc.steps.length - 1);
+        doc.currentStepIndex = Math.min(maxIndex, Number(doc.currentStepIndex || 0) + 1);
+        await doc.save();
+        return res.json({ ok: true, currentStepIndex: doc.currentStepIndex });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.patch('/api/diagnostic-interventions/:id/decision', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const finalDecision = String(req.body?.finalDecision || '').trim().toUpperCase();
+        const finalNote = String(req.body?.finalNote || '').trim();
+        if (!['CAPTEUR_FAULT', 'REAL_MACHINE_FAULT'].includes(finalDecision)) {
+            return res.status(400).json({ error: 'finalDecision invalide' });
+        }
+        const doc = await DiagnosticIntervention.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Intervention introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+        doc.finalDecision = finalDecision;
+        doc.finalNote = finalNote;
+        await doc.save();
+        return res.json({ ok: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+app.patch('/api/diagnostic-interventions/:id/status', requireAuth, requireFieldOperator, async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const status = String(req.body?.status || '').trim().toUpperCase();
+        if (!['OPEN', 'IN_PROGRESS', 'BLOCKED', 'DONE', 'CANCELLED'].includes(status)) {
+            return res.status(400).json({ error: 'status invalide' });
+        }
+        const doc = await DiagnosticIntervention.findById(id);
+        if (!doc) return res.status(404).json({ error: 'Intervention introuvable' });
+        if (!(await assertMaintenanceOrderCompanyAccess(req, res, String(doc.companyId || '')))) return;
+        doc.status = status;
+        if (status === 'DONE' || status === 'CANCELLED') {
+            doc.finishedAt = new Date();
+        }
+        await doc.save();
+        return res.json({ ok: true });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
     }
 });
 
@@ -1944,9 +2573,37 @@ app.get('/api/conception/workspace', requireAuth, async (req, res) => {
         if (req.auth.role !== 'conception') {
             return res.status(403).json({ error: 'Accès réservé aux comptes conception' });
         }
-        const user = await Concepteur.findById(req.auth.sub).lean();
+        const subRaw = [req.auth.sub, req.auth.subject, req.auth.id]
+            .map((x) => (x != null ? String(x).trim() : ''))
+            .find((s) => s.length > 0) || '';
+        let user = null;
+        if (subRaw && mongoose.Types.ObjectId.isValid(subRaw)) {
+            user = await Concepteur.findById(subRaw).lean();
+        }
+        const cMail = req.auth.cMail != null ? String(req.auth.cMail).toLowerCase().trim() : '';
+        const cUser = req.auth.cUser != null ? String(req.auth.cUser).trim() : '';
+        if (!user && cMail) {
+            user = await Concepteur.findOne({ email: cMail }).lean();
+        }
+        if (!user && cUser) {
+            user = await Concepteur.findOne({ username: cUser }).lean();
+        }
+        const coId = req.auth.companyId != null ? String(req.auth.companyId).trim() : '';
+        if (!user && coId) {
+            const list = await Concepteur.find({ companyId: coId }).lean();
+            if (list.length === 1) {
+                user = list[0];
+            } else if (list.length > 1 && cMail) {
+                user = list.find((x) => String(x.email || '').toLowerCase() === cMail) || null;
+            } else if (list.length > 1 && cUser) {
+                user = list.find((x) => String(x.username || '').trim() === cUser) || null;
+            }
+        }
         if (!user) {
-            return res.status(404).json({ error: 'Utilisateur introuvable' });
+            return res.status(404).json({
+                error: 'Utilisateur introuvable',
+                hint: 'Déconnectez-vous puis reconnectez-vous, ou exécutez: npm run seed:demo && npm run seed:dev-concepteur',
+            });
         }
         const machineIds = (user.machineIds || []).map((x) => String(x).trim()).filter(Boolean);
         const companyId = user.companyId != null ? String(user.companyId).trim() : '';

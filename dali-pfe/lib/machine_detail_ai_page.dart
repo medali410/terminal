@@ -3,8 +3,11 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 import 'services/api_service.dart';
+import 'utils/panne_display.dart';
 import 'add_technician_page.dart';
 import 'technician_profile_page.dart';
+import 'add_maintenance_agent_page.dart';
+import 'maintenance_agent_detail_page.dart';
 import 'dart:async';
 
 class MachineDetailPage extends StatefulWidget {
@@ -24,7 +27,7 @@ class MachineDetailPage extends StatefulWidget {
   State<MachineDetailPage> createState() => _MachineDetailPageState();
 }
 
-class _MachineDetailPageState extends State<MachineDetailPage> {
+class _MachineDetailPageState extends State<MachineDetailPage> with TickerProviderStateMixin {
   late io.Socket _socket;
   late String _machineId;
   late Set<String> _acceptedMachineIds;
@@ -36,6 +39,8 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   double _thermal = 0;
   double _pressure = 0;
   double _power = 0;
+  double _powerRawW = 0;
+  double _vibration = 0;
   double _rpm = 0;
   double _torque = 0;
   double _toolWear = 0;
@@ -51,6 +56,8 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   int _iaProbPanne = 0;
   String _iaNiveau = 'INCONNU';
   String _iaPanneType = '—';
+  String _scenarioLabel = '';
+  String _scenarioExplanation = '';
   double? _iaRulEstime;
   double? _iaRulHeuresIndicatif;
   String _machineIaMotorType = 'EL_M';
@@ -59,23 +66,27 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   bool _savingIaProfile = false;
   bool _requiresStop = false;
   String _notificationMessage = '';
-  final List<double> _riskHistory = <double>[];
+  late AnimationController _pulseCtrl;
 
   String _motor3dAsset = 'assets/images/motor_3d_default.png';
   bool _panneAlertSent = false;
   bool _machineStopped = false;
   bool _isStoppingMachine = false;
 
-  String _sideTab = 'dashboard';
+  String _sideTab = 'dashboard'; // dashboard | history | maintenance | technicians
   List<Map<String, dynamic>>? _techniciansForMachine;
   bool _loadingTechnicians = false;
+  bool _loadingMaintenance = false;
+  String? _maintenanceError;
+  List<Map<String, dynamic>> _maintenanceOrders = <Map<String, dynamic>>[];
+  String _maintenanceFilterStatus = 'ALL';
+  String _maintenanceFilterPriority = 'ALL';
 
-  static const _bg = Color(0xFF10102B);
-  static const _panel = Color(0xFF1D1D38);
-  static const _panel2 = Color(0xFF272743);
-  static const _panel3 = Color(0xFF32324E);
-  static const _orange = Color(0xFFFF6E00);
-  static const _orangeLight = Color(0xFFFFB692);
+  static const _bg = Color(0xFF0D0E1B);
+  static const _panel = Color(0xFF12131F);
+  static const _panel2 = Color(0xFF161826);
+  static const _panel3 = Color(0xFF1E2030);
+  static const _orange = Color(0xFFFF7E21);
   static const _cyan = Color(0xFF75D1FF);
   static const _text = Color(0xFFE2DFFF);
   static const _muted = Color(0xFFE2BFB0);
@@ -85,10 +96,12 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   @override
   void initState() {
     super.initState();
+    _pulseCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 700))..repeat(reverse: true);
     _machineId = widget.machineId.trim();
     _acceptedMachineIds = _buildAcceptedMachineIds(_machineId, widget.machineName);
     _historyFuture = ApiService.getTelemetryHistory(_machineId, limit: 20);
     _loadInitialTelemetry();
+    _loadMaintenanceOrders();
     _initSocket();
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadMachineIaProfile());
   }
@@ -129,9 +142,11 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     setState(() {
       _thermal = _toDouble(data['temperature'] ?? m?['thermal'], _thermal);
       _pressure = _toDouble(data['pressure'] ?? m?['pressure'], _pressure);
+      _vibration = _toDouble(data['vibration'] ?? m?['vibration'], _vibration);
       final pw = data['power'] ?? m?['power'];
       if (pw != null) {
         final rp = _toDouble(pw, 0);
+        _powerRawW = rp;
         // Le backend envoie souvent couple×rpm en « unités grandes » (> ~3000) : affichage kW.
         _power = rp > 3000 ? rp / 1000.0 : rp;
       }
@@ -154,13 +169,19 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
       if (prob != null) {
         final p = _toDouble(prob, 0);
         _iaProbPanne = p <= 1 ? (p * 100).round().clamp(0, 100) : p.round().clamp(0, 100);
-        _riskHistory.add(_iaProbPanne.toDouble());
-        if (_riskHistory.length > 30) _riskHistory.removeAt(0);
       }
       _iaNiveau = (data['niveau'] ??
               (_iaProbPanne >= 70 ? 'CRITIQUE' : _iaProbPanne >= 40 ? 'SURVEILLANCE' : 'NORMAL'))
           .toString();
       _iaPanneType = (data['panne_type'] ?? data['scenarioLabel'] ?? fs?['scenarioLabel'] ?? _iaPanneType).toString();
+      final expl = (data['scenarioExplanation'] ?? fs?['scenarioExplanation'])?.toString();
+      if (expl != null && expl.isNotEmpty) {
+        _scenarioExplanation = expl;
+      }
+      final sl = (data['scenarioLabel'] ?? fs?['scenarioLabel'])?.toString();
+      if (sl != null && sl.isNotEmpty) {
+        _scenarioLabel = sl;
+      }
       final rul = data['rul_estime'] ?? data['rul'];
       if (rul != null) _iaRulEstime = _toDouble(rul, _iaRulEstime ?? 0);
       final rh = data['rul_heures_indicatif'];
@@ -226,7 +247,7 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   void _initSocket() {
-    _socket = io.io('http://localhost:3001', <String, dynamic>{
+    _socket = io.io(ApiService.socketBaseUrl, <String, dynamic>{
       'transports': ['websocket'],
       'autoConnect': true,
     });
@@ -266,11 +287,26 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
 
   @override
   void dispose() {
+    _pulseCtrl.dispose();
     _teamChatController.dispose();
     _adminRulScaleController.dispose();
     _socket.dispose();
     super.dispose();
   }
+
+  PanneUiHints get _panneHints => computePanneUiHints(
+        probPanne: _iaProbPanne,
+        panneType: _iaPanneType,
+        scenarioLabel: _scenarioLabel,
+        scenarioExplanation: _scenarioExplanation,
+        thermal: _thermal,
+        pressure: _pressure,
+        vibration: _vibration,
+        power: _powerRawW,
+        magnetic: _magnetic,
+        infrared: _infrared,
+        ultrasonic: _ultrasonic,
+      );
 
   Future<void> _loadMachineIaProfile() async {
     try {
@@ -328,14 +364,35 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
       _senderRole == 'admin' ||
       _senderRole == 'company_admin';
 
-  String _rulKpiLabel() {
-    if (_iaRulHeuresIndicatif != null) {
-      return '${_iaRulHeuresIndicatif!.toStringAsFixed(1)} h (indicatif, calibration)';
+  /// Texte « type de panne + après X jours » (RUL heures → jours si disponible).
+  String _iaHorizonJoursLine() {
+    if (_iaRulHeuresIndicatif != null && _iaRulHeuresIndicatif! > 0) {
+      final j = (_iaRulHeuresIndicatif! / 24.0).ceil().clamp(1, 9999);
+      return 'Estimation : incident sous environ $j jour${j > 1 ? 's' : ''}';
     }
-    if (_iaRulEstime != null) {
-      return '${_iaRulEstime!.toStringAsFixed(1)} (sortie modèle, non convertie en h)';
+    if (_iaRulEstime != null && _iaRulEstime! > 0) {
+      final r = _iaRulEstime!;
+      if (r >= 48) {
+        final j = (r / 24.0).ceil().clamp(1, 9999);
+        return 'Horizon modèle : ~$j jour${j > 1 ? 's' : ''}';
+      }
+      final j = r.ceil().clamp(1, 999);
+      return 'Horizon modèle : ~$j jour${j > 1 ? 's' : ''}';
     }
-    return 'N/A';
+    return 'Délai avant panne : non estimé (données RUL insuffisantes)';
+  }
+
+  /// Message d’alerte uniquement si risque ou notification serveur.
+  String? _iaMessagePanneSiApplicable() {
+    final n = _notificationMessage.trim();
+    if (n.isNotEmpty) return n;
+    if (_panneHints.summaryLine.isNotEmpty && _iaProbPanne >= kPanneUiProbMin) {
+      return _panneHints.summaryLine;
+    }
+    if (_iaProbPanne >= 28 || _requiresStop) {
+      return _iaAdviceMessage;
+    }
+    return null;
   }
 
   String get _teamRoomId => 'team_machine_${_machineId.toUpperCase()}';
@@ -523,22 +580,51 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
                           ? _technicianListPanel()
                           : _sideTab == 'maintenance'
                               ? _maintenancePanel()
-                              : ListView(
-                                  children: [
-                                    _motor3dSection(),
-                                    const SizedBox(height: 10),
-                                    LayoutBuilder(
-                                      builder: (context, c) {
-                                        final right = c.maxWidth > 1150;
-                                        return right
-                                            ? Row(children: [Expanded(flex: 7, child: _sensorsPanel()), const SizedBox(width: 10), Expanded(flex: 5, child: _aiPanel())])
-                                            : Column(children: [_sensorsPanel(), const SizedBox(height: 10), _aiPanel()]);
+                              : _sideTab == 'history'
+                                  ? _historyTabBody()
+                                  : LayoutBuilder(
+                                      builder: (context, outer) {
+                                        return SingleChildScrollView(
+                                          physics: const AlwaysScrollableScrollPhysics(),
+                                          child: ConstrainedBox(
+                                            constraints: BoxConstraints(minWidth: outer.maxWidth),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                                              children: [
+                                                _motor3dSection(),
+                                                const SizedBox(height: 16),
+                                                LayoutBuilder(
+                                                  builder: (context, c) {
+                                                    final wide = c.maxWidth > 1150;
+                                                    if (wide) {
+                                                      return Row(
+                                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                                        children: [
+                                                          Expanded(flex: 58, child: _sensorsPanel()),
+                                                          const SizedBox(width: 16),
+                                                          Expanded(flex: 42, child: _aiPanel()),
+                                                        ],
+                                                      );
+                                                    }
+                                                    return Column(
+                                                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                                                      children: [
+                                                        _sensorsPanel(),
+                                                        const SizedBox(height: 16),
+                                                        _aiPanel(),
+                                                      ],
+                                                    );
+                                                  },
+                                                ),
+                                                const SizedBox(height: 16),
+                                                _historyPanel(),
+                                                const SizedBox(height: 24),
+                                              ],
+                                            ),
+                                          ),
+                                        );
                                       },
                                     ),
-                                    const SizedBox(height: 10),
-                                    _historyPanel(),
-                                  ],
-                                ),
                     ),
                     const SizedBox(height: 12),
                     _bottomTicker(),
@@ -553,24 +639,78 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   Widget _topNav() {
-    return Row(
+    final unitTitle = (widget.machineName != null && widget.machineName!.trim().isNotEmpty)
+        ? widget.machineName!.trim().toUpperCase()
+        : 'MACHINE ${_machineId.length > 6 ? _machineId.substring(_machineId.length - 6) : _machineId}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('KINETIC_OBSERVATORY', style: GoogleFonts.inter(fontWeight: FontWeight.w900, color: _orange)),
-        const Spacer(),
-        _messageBellButton(),
-        const SizedBox(width: 8),
-        TextButton.icon(
-          onPressed: _openTeamMessenger,
-          icon: const Icon(Icons.forum_outlined, size: 16, color: _cyan),
-          label: Text(
-            'Messagerie équipe',
-            style: GoogleFonts.spaceGrotesk(fontSize: 11, color: _cyan),
-          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'ASSET TERMINAL // $_machineId',
+                    style: GoogleFonts.spaceGrotesk(
+                      fontSize: 10,
+                      color: _orange,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.35,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    unitTitle,
+                    style: GoogleFonts.spaceGrotesk(
+                      fontSize: 22,
+                      color: _text,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: -0.4,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'S/N: $_machineId · STATUS: ${_machineStopped ? 'ARRÊT' : (_iaProbPanne >= 70 ? 'INSTABLE' : 'OPÉRATIONNEL')}',
+                    style: GoogleFonts.inter(fontSize: 10, color: _text.withOpacity(0.45), fontWeight: FontWeight.w500),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              onPressed: () {},
+              icon: Icon(Icons.notifications_none_rounded, color: _text.withOpacity(0.5), size: 22),
+              tooltip: 'Notifications',
+            ),
+            IconButton(
+              onPressed: () {},
+              icon: Icon(Icons.grid_view_rounded, color: _text.withOpacity(0.5), size: 22),
+              tooltip: 'Vues',
+            ),
+            IconButton(
+              onPressed: () {},
+              icon: Icon(Icons.person_outline_rounded, color: _text.withOpacity(0.5), size: 24),
+              tooltip: 'Profil',
+            ),
+            const SizedBox(width: 4),
+            _messageBellButton(),
+            const SizedBox(width: 4),
+            TextButton.icon(
+              onPressed: _openTeamMessenger,
+              icon: const Icon(Icons.forum_outlined, size: 16, color: _cyan),
+              label: Text('Messagerie', style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _cyan, fontWeight: FontWeight.w600)),
+            ),
+            IconButton(
+              onPressed: () {},
+              icon: const Icon(Icons.settings_outlined, color: _muted, size: 22),
+              tooltip: 'Réglages',
+            ),
+          ],
         ),
-        const SizedBox(width: 8),
-        const Icon(Icons.notifications_active_outlined, color: _muted, size: 18),
-        const SizedBox(width: 10),
-        const Icon(Icons.settings, color: _muted, size: 18),
+        const SizedBox(height: 14),
+        Divider(height: 1, color: Colors.white.withOpacity(0.07)),
       ],
     );
   }
@@ -697,61 +837,124 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
 
   Widget _leftNav() {
     return Container(
-      width: 220,
+      width: 232,
       color: _panel,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SizedBox(height: 20),
+          const SizedBox(height: 24),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(children: [
-              Container(
-                width: 36, height: 36,
-                decoration: BoxDecoration(color: _orange.withOpacity(0.15), borderRadius: BorderRadius.circular(10)),
-                child: const Icon(Icons.precision_manufacturing_rounded, color: _orange, size: 20),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(_machineId, style: GoogleFonts.spaceGrotesk(fontSize: 11, color: _orangeLight, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
-                  Text('Machine active', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _green, fontWeight: FontWeight.w600)),
-                ]),
-              ),
-            ]),
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('KINETIC.OS', style: GoogleFonts.spaceGrotesk(fontSize: 18, fontWeight: FontWeight.w900, color: _orange, letterSpacing: 0.5)),
+                const SizedBox(height: 4),
+                Text(
+                  'PRECISION PREDICTIVE',
+                  style: GoogleFonts.spaceGrotesk(fontSize: 8, color: _text.withOpacity(0.55), letterSpacing: 1.6, fontWeight: FontWeight.w600),
+                ),
+              ],
+            ),
           ),
-          const SizedBox(height: 20),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Text('NAVIGATION', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _muted.withOpacity(0.5), letterSpacing: 2, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 28),
+          _kineticNavItem(
+            label: 'DASHBOARD',
+            icon: Icons.dashboard_outlined,
+            active: false,
+            onTap: () {
+              if (Navigator.of(context).canPop()) {
+                Navigator.of(context).pop();
+              }
+            },
           ),
-          const SizedBox(height: 8),
-          _navItem('DASHBOARD', Icons.dashboard_rounded, 'dashboard'),
-          _navItem('TECHNICIENS', Icons.engineering_rounded, 'technicians'),
-          _navItem('MAINTENANCE', Icons.build_circle_rounded, 'maintenance'),
+          _kineticNavItem(
+            label: 'ASSETS',
+            icon: Icons.precision_manufacturing_outlined,
+            active: _sideTab == 'dashboard',
+            onTap: () => setState(() => _sideTab = 'dashboard'),
+          ),
+          _kineticNavItem(
+            label: 'INTELLIGENCE',
+            icon: Icons.psychology_outlined,
+            active: false,
+            onTap: () => setState(() => _sideTab = 'dashboard'),
+          ),
+          _kineticNavItem(
+            label: 'HISTORY',
+            icon: Icons.history_rounded,
+            active: _sideTab == 'history',
+            onTap: () => setState(() => _sideTab = 'history'),
+          ),
+          _kineticNavItem(
+            label: 'CONFIGURATION',
+            icon: Icons.tune_rounded,
+            active: _sideTab == 'maintenance',
+            onTap: () => setState(() => _sideTab = 'maintenance'),
+          ),
+          _kineticNavItem(
+            label: 'ÉQUIPE',
+            icon: Icons.groups_outlined,
+            active: _sideTab == 'technicians',
+            onTap: () {
+              setState(() => _sideTab = 'technicians');
+              if (_techniciansForMachine == null && !_loadingTechnicians) {
+                _loadTechniciansForMachine();
+              }
+            },
+          ),
           const Spacer(),
           Padding(
-            padding: const EdgeInsets.all(16),
-            child: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(color: _panel2, borderRadius: BorderRadius.circular(10)),
-              child: Row(children: [
-                Container(
-                  width: 8, height: 8,
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: () => setState(() => _sideTab = 'dashboard'),
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
                   decoration: BoxDecoration(
-                    color: _machineStopped ? _red : _green,
-                    shape: BoxShape.circle,
-                    boxShadow: [BoxShadow(color: (_machineStopped ? _red : _green).withOpacity(0.5), blurRadius: 6)],
+                    color: const Color(0xFF0A0B12),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: _orange.withOpacity(0.35)),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: _lastMqttPacketAt != null ? _green : _orange,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: (_lastMqttPacketAt != null ? _green : _orange).withOpacity(0.45),
+                              blurRadius: 8,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'SYSTEM LIVE',
+                              style: GoogleFonts.spaceGrotesk(fontSize: 11, color: _orange, fontWeight: FontWeight.w800, letterSpacing: 1.4),
+                            ),
+                            Text(
+                              _machineStopped ? 'Arrêt' : (_lastMqttPacketAt != null ? 'Flux MQTT' : 'Veille'),
+                              style: GoogleFonts.inter(fontSize: 9, color: _text.withOpacity(0.65)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    _machineStopped ? 'Arrêtée' : 'En marche',
-                    style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _machineStopped ? _red : _green, fontWeight: FontWeight.w600),
-                  ),
-                ),
-              ]),
+              ),
             ),
           ),
         ],
@@ -759,28 +962,56 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     );
   }
 
-  Widget _navItem(String label, IconData icon, String tab) {
-    final active = _sideTab == tab;
-    return InkWell(
-      onTap: () {
-        setState(() => _sideTab = tab);
-        if (tab == 'technicians' && _techniciansForMachine == null && !_loadingTechnicians) {
-          _loadTechniciansForMachine();
-        }
-      },
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        decoration: BoxDecoration(
-          color: active ? _orange.withOpacity(0.10) : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-          border: active ? Border.all(color: _orange.withOpacity(0.3)) : null,
+  Widget _kineticNavItem({
+    required String label,
+    required IconData icon,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 0),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          child: IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  width: 3,
+                  decoration: BoxDecoration(
+                    color: active ? _orange : Colors.transparent,
+                    borderRadius: const BorderRadius.horizontal(right: Radius.circular(2)),
+                  ),
+                ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 16, 10),
+                    child: Row(
+                      children: [
+                        Icon(icon, size: 18, color: active ? _orange : _muted.withOpacity(0.45)),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            label,
+                            style: GoogleFonts.spaceGrotesk(
+                              fontSize: 10,
+                              letterSpacing: 1.15,
+                              fontWeight: active ? FontWeight.w800 : FontWeight.w500,
+                              color: active ? _text : _muted.withOpacity(0.75),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
-        child: Row(children: [
-          Icon(icon, size: 16, color: active ? _orange : _muted.withOpacity(0.6)),
-          const SizedBox(width: 10),
-          Text(label, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: active ? _orangeLight : _muted, letterSpacing: 1.2, fontWeight: active ? FontWeight.w700 : FontWeight.w500)),
-        ]),
       ),
     );
   }
@@ -788,11 +1019,35 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   Future<void> _loadTechniciansForMachine() async {
     setState(() => _loadingTechnicians = true);
     try {
-      final all = await ApiService.getTechnicians();
-      final filtered = all.where((t) {
-        final mids = (t['machineIds'] as List?)?.map((e) => e.toString()).toList() ?? [];
-        return mids.any((mid) => _acceptedMachineIds.contains(mid) || mid == _machineId);
-      }).toList();
+      final List<Map<String, dynamic>> filtered = <Map<String, dynamic>>[];
+      try {
+        final team = await ApiService.getTeamDirectory();
+        for (final member in team) {
+          final kind = (member['directoryKind'] ?? '').toString();
+          if (kind != 'technician' && kind != 'maintenance') continue;
+          final rawMap = member['raw'];
+          final raw = rawMap is Map ? Map<String, dynamic>.from(rawMap) : <String, dynamic>{};
+          final mids = ((raw['machineIds'] as List?) ?? const [])
+              .map((e) => e.toString())
+              .toList();
+          final matches = mids.any((mid) => _acceptedMachineIds.contains(mid) || mid == _machineId);
+          if (!matches) continue;
+          filtered.add({
+            ...raw,
+            'directoryKind': kind,
+            'name': member['name'] ?? raw['name'] ?? '',
+            'email': member['email'] ?? raw['email'] ?? '',
+            'specialty': member['specialization'] ?? raw['specialization'] ?? 'Généraliste',
+            'technicianId': raw['technicianId'] ?? member['id'] ?? '',
+          });
+        }
+      } catch (_) {
+        final all = await ApiService.getTechnicians();
+        filtered.addAll(all.where((t) {
+          final mids = (t['machineIds'] as List?)?.map((e) => e.toString()).toList() ?? [];
+          return mids.any((mid) => _acceptedMachineIds.contains(mid) || mid == _machineId);
+        }));
+      }
       if (mounted) setState(() { _techniciansForMachine = filtered; _loadingTechnicians = false; });
     } catch (e) {
       if (mounted) setState(() { _techniciansForMachine = []; _loadingTechnicians = false; });
@@ -800,181 +1055,200 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   Widget _motor3dSection() {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: _panel2,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: _machineStopped ? _red.withOpacity(0.5) : Colors.white10),
-        boxShadow: _machineStopped
-            ? [BoxShadow(color: _red.withOpacity(0.1), blurRadius: 20, spreadRadius: 1)]
-            : null,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(width: 3, height: 22, color: _orange),
-              const SizedBox(width: 8),
-              Text('MODÈLE 3D DU MOTEUR',
-                  style: GoogleFonts.inter(fontSize: 18, fontWeight: FontWeight.w900, color: _text)),
-              const Spacer(),
-              if (_machineStopped)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: _red.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: _red.withOpacity(0.6)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.stop_circle, color: _red, size: 14),
-                      const SizedBox(width: 6),
-                      Text('MACHINE ARRÊTÉE',
-                          style: GoogleFonts.spaceGrotesk(
-                              fontSize: 10, color: _red, fontWeight: FontWeight.w700, letterSpacing: 1)),
-                    ],
-                  ),
-                )
-              else
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: _riskColor.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: _riskColor.withOpacity(0.5)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(width: 8, height: 8,
-                          decoration: BoxDecoration(color: _riskColor, shape: BoxShape.circle)),
-                      const SizedBox(width: 6),
-                      Text(_riskLabelFr,
-                          style: GoogleFonts.spaceGrotesk(
-                              fontSize: 10, color: _riskColor, fontWeight: FontWeight.w700, letterSpacing: 1)),
-                    ],
-                  ),
-                ),
-              const SizedBox(width: 10),
-              if (_canControlMachine) ...[
-                _emergencyStopButton(),
-                const SizedBox(width: 10),
-              ],
-              ElevatedButton.icon(
-                onPressed: _changeMotorImage,
-                icon: const Icon(Icons.image_outlined, size: 16),
-                label: Text('Changer image',
-                    style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w600)),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: _orange,
-                  foregroundColor: const Color(0xFF341100),
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                ),
-              ),
-            ],
+    final rendement = (100 - _iaProbPanne * 0.82).clamp(38.0, 99.2);
+    final alerteCritique = _machineStopped || _requiresStop || _iaProbPanne >= 70;
+    final motorTitle = (widget.machineName != null && widget.machineName!.trim().isNotEmpty)
+        ? widget.machineName!.trim().toUpperCase()
+        : 'MOTEUR INDUSTRIEL';
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border.all(color: Colors.white.withOpacity(0.06)),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF14162A), Color(0xFF0D0E1B)],
           ),
-          const SizedBox(height: 16),
-          Center(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Container(
-                constraints: const BoxConstraints(maxHeight: 320),
-                decoration: BoxDecoration(
-                  color: _bg,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: _machineStopped ? _red.withOpacity(0.4) : _riskColor.withOpacity(0.2)),
-                  boxShadow: [
-                    BoxShadow(
-                      color: (_machineStopped ? _red : _riskColor).withOpacity(0.08),
-                      blurRadius: 30,
-                      spreadRadius: 2,
-                    ),
-                  ],
-                ),
-                child: Stack(
-                  children: [
-                    Image.asset(
-                      _motor3dAsset,
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, __, ___) => SizedBox(
-                        height: 280,
-                        width: double.infinity,
-                        child: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.precision_manufacturing, size: 80, color: _muted.withOpacity(0.3)),
-                              const SizedBox(height: 12),
-                              Text('Espace réservé — Modèle 3D',
-                                  style: GoogleFonts.inter(color: _muted, fontSize: 14, fontWeight: FontWeight.w600)),
-                              const SizedBox(height: 6),
-                              Text('Le viewer 3D interactif sera intégré ici',
-                                  style: GoogleFonts.spaceGrotesk(color: _muted.withOpacity(0.6), fontSize: 11)),
-                              const SizedBox(height: 16),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                                decoration: BoxDecoration(
-                                  color: _panel.withOpacity(0.8),
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: _orange.withOpacity(0.3)),
-                                ),
-                                child: Text('GLFW / Three.js — Bientôt disponible',
-                                    style: GoogleFonts.spaceGrotesk(
-                                        color: _orange.withOpacity(0.7), fontSize: 10, letterSpacing: 1)),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    if (_machineStopped)
+        ),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              right: -40,
+              top: -30,
+              child: Icon(Icons.blur_circular, size: 180, color: _orange.withOpacity(0.06)),
+            ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: 260,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
                       Positioned.fill(
-                        child: Container(
+                        child: DecoratedBox(
                           decoration: BoxDecoration(
-                            color: Colors.black.withOpacity(0.5),
-                            borderRadius: BorderRadius.circular(14),
-                          ),
-                          child: Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(Icons.power_off, color: _red, size: 48),
-                                const SizedBox(height: 8),
-                                Text('MOTEUR ARRÊTÉ',
-                                    style: GoogleFonts.inter(
-                                        color: _red, fontSize: 20, fontWeight: FontWeight.w900)),
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                _cyan.withOpacity(0.04),
+                                Colors.transparent,
+                                Colors.black.withOpacity(0.45),
                               ],
                             ),
                           ),
                         ),
                       ),
-                  ],
+                      Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Image.asset(
+                            _motor3dAsset,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => Icon(Icons.precision_manufacturing, size: 100, color: _muted.withOpacity(0.25)),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        top: 16,
+                        right: 16,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          decoration: BoxDecoration(
+                            color: _panel2.withOpacity(0.92),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: Colors.white.withOpacity(0.08)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text('RENDEMENT', style: GoogleFonts.spaceGrotesk(fontSize: 8, color: _muted.withOpacity(0.8), letterSpacing: 1.2)),
+                              Text(
+                                '${rendement.toStringAsFixed(1)}%',
+                                style: GoogleFonts.spaceGrotesk(fontSize: 20, color: _cyan, fontWeight: FontWeight.w900),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        left: 18,
+                        bottom: 16,
+                        right: 18,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Container(
+                                        width: 10,
+                                        height: 10,
+                                        decoration: BoxDecoration(
+                                          color: alerteCritique ? const Color(0xFFFF3B3B) : _green,
+                                          shape: BoxShape.circle,
+                                          boxShadow: [
+                                            BoxShadow(
+                                              color: (alerteCritique ? const Color(0xFFFF3B3B) : _green).withOpacity(0.55),
+                                              blurRadius: 10,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        alerteCritique ? 'ALERTE CRITIQUE' : 'NOMINAL',
+                                        style: GoogleFonts.spaceGrotesk(
+                                          fontSize: 10,
+                                          color: alerteCritique ? const Color(0xFFFF3B3B) : _green,
+                                          fontWeight: FontWeight.w800,
+                                          letterSpacing: 1.1,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    motorTitle,
+                                    style: GoogleFonts.spaceGrotesk(fontSize: 20, color: _text, fontWeight: FontWeight.w900, letterSpacing: -0.3),
+                                  ),
+                                  Text(
+                                    'S/N: $_machineId',
+                                    style: GoogleFonts.inter(fontSize: 10, color: _text.withOpacity(0.5)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (_canControlMachine) ...[
+                              _emergencyStopButton(),
+                              const SizedBox(width: 8),
+                            ],
+                            ElevatedButton.icon(
+                              onPressed: _changeMotorImage,
+                              icon: const Icon(Icons.image_outlined, size: 16),
+                              label: Text('Image', style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w700)),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: _orange,
+                                foregroundColor: const Color(0xFF1A0A00),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_machineStopped)
+                        Positioned.fill(
+                          child: Container(
+                            color: Colors.black.withOpacity(0.55),
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.power_off, color: Color(0xFFFF8A80), size: 44),
+                                  const SizedBox(height: 8),
+                                  Text('MOTEUR ARRÊTÉ', style: GoogleFonts.spaceGrotesk(color: const Color(0xFFFF8A80), fontSize: 14, fontWeight: FontWeight.w800)),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-              ),
+                Container(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+                  decoration: BoxDecoration(
+                    color: _panel2.withOpacity(0.65),
+                    border: Border(top: BorderSide(color: Colors.white.withOpacity(0.05))),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _motorInfoChip('Machine', _machineId, _cyan),
+                        const SizedBox(width: 8),
+                        _motorInfoChip('Zone', _zone, _orange),
+                        const SizedBox(width: 8),
+                        _motorInfoChip('Temp.', '${_thermal.toStringAsFixed(1)}°C', _thermal >= 75 ? _red : _green, panneKey: 'thermal'),
+                        const SizedBox(width: 8),
+                        _motorInfoChip('Risque IA', '$_iaProbPanne%', _riskColor),
+                        const SizedBox(width: 8),
+                        _motorInfoChip('Statut', _machineStopped ? 'ARRÊTÉ' : 'EN MARCHE', _machineStopped ? _red : _green),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              _motorInfoChip('Machine', _machineId, _cyan),
-              const SizedBox(width: 10),
-              _motorInfoChip('Zone', _zone, _orange),
-              const SizedBox(width: 10),
-              _motorInfoChip('Temp.', '${_thermal.toStringAsFixed(1)}°C',
-                  _thermal >= 75 ? _red : _green),
-              const SizedBox(width: 10),
-              _motorInfoChip('Risque IA', '$_iaProbPanne%', _riskColor),
-              const SizedBox(width: 10),
-              _motorInfoChip('Statut', _machineStopped ? 'ARRÊTÉ' : 'EN MARCHE',
-                  _machineStopped ? _red : _green),
-            ],
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1019,25 +1293,41 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     );
   }
 
-  Widget _motorInfoChip(String label, String value, Color accent) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: _panel,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: accent.withOpacity(0.3)),
-      ),
-      child: Column(
-        children: [
-          Text(label,
-              style: GoogleFonts.spaceGrotesk(
-                  fontSize: 9, color: _muted, letterSpacing: 1)),
-          const SizedBox(height: 2),
-          Text(value,
-              style: GoogleFonts.inter(
-                  fontSize: 13, color: accent, fontWeight: FontWeight.w800)),
-        ],
-      ),
+  Widget _motorInfoChip(String label, String value, Color accent, {String? panneKey}) {
+    final stress = panneKey != null && _panneHints.highlightMetrics.contains(panneKey);
+    return AnimatedBuilder(
+      animation: _pulseCtrl,
+      builder: (_, __) {
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: _panel,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: stress
+                  ? const Color(0xFFFF7B7B).withOpacity(0.55 + 0.4 * _pulseCtrl.value)
+                  : accent.withOpacity(0.3),
+              width: stress ? 2.2 : 1,
+            ),
+            boxShadow: stress
+                ? [BoxShadow(color: const Color(0xFFFF7B7B).withOpacity(0.22 * _pulseCtrl.value), blurRadius: 8)]
+                : null,
+          ),
+          child: Column(
+            children: [
+              Text(label,
+                  style: GoogleFonts.spaceGrotesk(
+                      fontSize: 9, color: _muted, letterSpacing: 1)),
+              const SizedBox(height: 2),
+              Text(value,
+                  style: GoogleFonts.inter(
+                      fontSize: 13,
+                      color: stress ? const Color(0xFFFFB4AB) : accent,
+                      fontWeight: FontWeight.w800)),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -1099,124 +1389,195 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   Widget _sensorsPanel() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          children: [
-            Container(width: 3, height: 18, decoration: BoxDecoration(color: _orange, borderRadius: BorderRadius.circular(2))),
-            const SizedBox(width: 8),
-            Text('CAPTEURS LIVE', style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w800, color: _text, letterSpacing: 1.0)),
-            const SizedBox(width: 8),
-            Container(
-              width: 6, height: 6,
-              decoration: BoxDecoration(
-                color: _lastMqttPacketAt != null ? _green : _red,
-                shape: BoxShape.circle,
-                boxShadow: [BoxShadow(color: (_lastMqttPacketAt != null ? _green : _red).withOpacity(0.5), blurRadius: 6)],
-              ),
-            ),
-            const Spacer(),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              decoration: BoxDecoration(color: _panel2, borderRadius: BorderRadius.circular(16)),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.wifi, size: 10, color: _muted.withOpacity(0.6)),
-                const SizedBox(width: 4),
-                Text('$_wifiRssi dBm · $_zone', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _muted)),
-              ]),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: BoxDecoration(
-            color: _panel,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.white10),
-          ),
-          child: Row(children: [
-            Icon(
-              _lastMqttPacketAt == null ? Icons.sync_disabled_rounded : Icons.sensors_rounded,
-              size: 11,
-              color: _lastMqttPacketAt == null ? _red : _green,
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                _lastMqttPacketAt == null
-                    ? 'En attente MQTT · $_machineId'
-                    : 'MQTT · $_machineId · $_mqttPacketCount paquets · ${_lastMqttPacketAt!.hour.toString().padLeft(2, '0')}:${_lastMqttPacketAt!.minute.toString().padLeft(2, '0')}:${_lastMqttPacketAt!.second.toString().padLeft(2, '0')}',
-                style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _lastMqttPacketAt == null ? _red.withOpacity(0.8) : _green.withOpacity(0.85), fontWeight: FontWeight.w600),
-              ),
-            ),
-          ]),
-        ),
-        const SizedBox(height: 12),
-        GridView.count(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          crossAxisCount: 4,
-          crossAxisSpacing: 8,
-          mainAxisSpacing: 8,
-          childAspectRatio: 2.6,
-          children: [
-            _sensorTile('Temperature', '${_thermal.toStringAsFixed(1)} °C', Icons.thermostat_rounded, _thermal >= 75 ? _red : _cyan),
-            _sensorTile(
-              'Pression',
-              _pressure > 0 && _pressure < 2
-                  ? '${_pressure.toStringAsFixed(3)} bar'
-                  : '${_pressure.toStringAsFixed(1)} bar',
-              Icons.speed_rounded,
-              _cyan,
-            ),
-            _sensorTile('Puissance', '${_power.toStringAsFixed(2)} kW', Icons.bolt_rounded, const Color(0xFFFFD54F)),
-            _sensorTile('RPM', '${_rpm.toStringAsFixed(0)} tr/min', Icons.rotate_right_rounded, _cyan),
-            _sensorTile('Présence', _presence >= 0.5 ? 'Détectée' : 'Absente', _presence >= 0.5 ? Icons.person_rounded : Icons.person_off_rounded, _presence >= 0.5 ? _green : _red),
-            _sensorTile('Couple', '${_torque.toStringAsFixed(1)} Nm', Icons.settings_input_component_rounded, const Color(0xFFB39DDB)),
-            _sensorTile('Usure outil', _toolWear <= 0 ? '—' : _toolWear.toStringAsFixed(0), Icons.build_circle_rounded, _orangeLight),
-            _sensorTile('Signal WiFi', '$_wifiRssi dBm', Icons.wifi_rounded, _cyan),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _sensorTile(String label, String value, IconData icon, Color accent) {
+    final irLabel = _infrared <= 0 ? 'N/A' : (_infrared < 1.5 ? 'FAIBLE' : 'ACTIF');
     return Container(
       decoration: BoxDecoration(
-        color: _panel,
-        borderRadius: BorderRadius.circular(12),
+        color: _panel2,
+        borderRadius: BorderRadius.circular(16),
         border: Border.all(color: Colors.white.withOpacity(0.06)),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      child: Row(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 36, height: 36,
-            decoration: BoxDecoration(
-              color: accent.withOpacity(0.10),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, size: 18, color: accent),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Icon(Icons.sensors_rounded, size: 18, color: _orange.withOpacity(0.9)),
+              const SizedBox(width: 10),
+              Text(
+                'TÉLÉMÉTRIE LIVE',
+                style: GoogleFonts.spaceGrotesk(fontSize: 11, fontWeight: FontWeight.w800, color: _text, letterSpacing: 1.4),
+              ),
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: (_lastMqttPacketAt != null ? _green : _red).withOpacity(0.12),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: (_lastMqttPacketAt != null ? _green : _red).withOpacity(0.35)),
+                ),
+                child: Text(
+                  _lastMqttPacketAt != null ? 'POLLING' : 'OFFLINE',
+                  style: GoogleFonts.spaceGrotesk(
+                    fontSize: 8,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.2,
+                    color: _lastMqttPacketAt != null ? _green : _red,
+                  ),
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '$_wifiRssi dBm · $_zone',
+                style: GoogleFonts.inter(fontSize: 9, color: _text.withOpacity(0.4)),
+              ),
+            ],
           ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.center,
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: _panel,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.white.withOpacity(0.05)),
+            ),
+            child: Row(
               children: [
-                Text(label, style: GoogleFonts.spaceGrotesk(fontSize: 11, color: _muted.withOpacity(0.7), fontWeight: FontWeight.w500)),
-                const SizedBox(height: 2),
-                Text(value, style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w700, color: _text), overflow: TextOverflow.ellipsis),
+                Icon(
+                  _lastMqttPacketAt == null ? Icons.sync_disabled_rounded : Icons.hub_rounded,
+                  size: 14,
+                  color: _lastMqttPacketAt == null ? _red.withOpacity(0.85) : _cyan.withOpacity(0.85),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _lastMqttPacketAt == null
+                        ? 'MQTT · attente flux · $_machineId'
+                        : 'MQTT · $_mqttPacketCount paquets · ${_lastMqttPacketAt!.hour.toString().padLeft(2, '0')}:${_lastMqttPacketAt!.minute.toString().padLeft(2, '0')}:${_lastMqttPacketAt!.second.toString().padLeft(2, '0')}',
+                    style: GoogleFonts.inter(fontSize: 10, color: _text.withOpacity(0.55), height: 1.2),
+                  ),
+                ),
               ],
             ),
           ),
+          if (_lastMqttPacketAt == null) ...[
+            const SizedBox(height: 8),
+            Text(
+              'Valeurs issues de la dernière télémétrie API jusqu’à réception MQTT.',
+              style: GoogleFonts.inter(fontSize: 9, height: 1.35, color: _muted.withOpacity(0.75)),
+            ),
+          ],
+          const SizedBox(height: 14),
+          GridView.count(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: 3,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            childAspectRatio: 1.22,
+            children: [
+              _sensorTile('THERMIQUE', '${_thermal.toStringAsFixed(1)} °C', Icons.thermostat_rounded, _thermal >= 75 ? _red : _cyan, panneKey: 'thermal'),
+              _sensorTile(
+                'PRESSION',
+                _pressure > 0 && _pressure < 2 ? '${_pressure.toStringAsFixed(3)} BAR' : '${_pressure.toStringAsFixed(1)} BAR',
+                Icons.speed_rounded,
+                _cyan,
+                panneKey: 'pressure',
+              ),
+              _sensorTile('PUISSANCE', '${_power.toStringAsFixed(1)} kW', Icons.bolt_rounded, const Color(0xFFFFD54F), panneKey: 'power'),
+              _sensorTile('VIBRATION', '${_vibration.toStringAsFixed(2)} mm/s', Icons.vibration_rounded, _vibration >= 4 ? _red : _cyan, panneKey: 'vibration'),
+              _sensorTile('MAGNÉTIQUE', '${_magnetic.toStringAsFixed(2)} mT', Icons.explore_rounded, const Color(0xFF90CAF9)),
+              _sensorTile('INFRA-ROUGE', irLabel, Icons.local_fire_department_outlined, const Color(0xFFFFAB91)),
+              _sensorTile('RPM', '${_rpm.toStringAsFixed(0)} tr/min', Icons.rotate_right_rounded, _cyan),
+              _sensorTile('COUPLE', '${_torque.toStringAsFixed(1)} Nm', Icons.settings_input_component_rounded, const Color(0xFFB39DDB)),
+              _sensorTile('PRÉSENCE', _presence >= 0.5 ? 'OK' : '—', _presence >= 0.5 ? Icons.person_rounded : Icons.person_off_rounded, _presence >= 0.5 ? _green : _muted),
+            ],
+          ),
         ],
       ),
+    );
+  }
+
+  Widget _sensorTile(String label, String value, IconData icon, Color accent, {String panneKey = ''}) {
+    final stress = panneKey.isNotEmpty && _panneHints.highlightMetrics.contains(panneKey);
+    return AnimatedBuilder(
+      animation: _pulseCtrl,
+      builder: (_, __) {
+        return Container(
+          decoration: BoxDecoration(
+            color: stress ? const Color(0xFFFF7B7B).withOpacity(0.07 + 0.1 * _pulseCtrl.value) : _panel,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: stress
+                  ? const Color(0xFFFF7B7B).withOpacity(0.5 + 0.45 * _pulseCtrl.value)
+                  : Colors.white.withOpacity(0.06),
+              width: stress ? 2 : 1,
+            ),
+            boxShadow: stress
+                ? [BoxShadow(color: const Color(0xFFFF7B7B).withOpacity(0.18 * _pulseCtrl.value), blurRadius: 10)]
+                : null,
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              Container(
+                width: 36, height: 36,
+                decoration: BoxDecoration(
+                  color: (stress ? const Color(0xFFFF7B7B) : accent).withOpacity(0.10),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, size: 18, color: stress ? const Color(0xFFFFB4AB) : accent),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(label,
+                              style: GoogleFonts.spaceGrotesk(
+                                  fontSize: 9, color: _muted.withOpacity(0.65), fontWeight: FontWeight.w700, letterSpacing: 0.8)),
+                        ),
+                        if (stress)
+                          Text('PANNE',
+                              style: GoogleFonts.spaceGrotesk(
+                                  fontSize: 7, color: const Color(0xFFFF7B7B), fontWeight: FontWeight.w800)),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(value,
+                        style: GoogleFonts.spaceGrotesk(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: stress ? const Color(0xFFFFB4AB) : _text,
+                            letterSpacing: -0.2),
+                        overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 8),
+                    Container(
+                      height: 3,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(2),
+                        gradient: LinearGradient(
+                          colors: [
+                            (stress ? const Color(0xFFFF7B7B) : accent).withOpacity(stress ? 0.95 : 0.35),
+                            (stress ? const Color(0xFFFF7B7B) : accent).withOpacity(0.05),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -1231,7 +1592,7 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
         Row(children: [
           Container(width: 3, height: 18, decoration: BoxDecoration(color: _orange, borderRadius: BorderRadius.circular(2))),
           const SizedBox(width: 8),
-          Text('TECHNICIENS', style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w800, color: _text, letterSpacing: 1.0)),
+          Text('ÉQUIPE MACHINE', style: GoogleFonts.inter(fontSize: 14, fontWeight: FontWeight.w800, color: _text, letterSpacing: 1.0)),
           const SizedBox(width: 8),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
@@ -1258,9 +1619,9 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
             child: Column(children: [
               const Icon(Icons.engineering_rounded, size: 40, color: _panel3),
               const SizedBox(height: 12),
-              Text('Aucun technicien assigné', style: GoogleFonts.inter(fontSize: 13, color: _muted, fontWeight: FontWeight.w600)),
+              Text('Aucun technicien/maintenance assigné', style: GoogleFonts.inter(fontSize: 13, color: _muted, fontWeight: FontWeight.w600)),
               const SizedBox(height: 4),
-              Text('Ajoutez un technicien pour cette machine', style: GoogleFonts.spaceGrotesk(fontSize: 11, color: _muted.withOpacity(0.6))),
+              Text('Ajoutez un membre équipe pour cette machine', style: GoogleFonts.spaceGrotesk(fontSize: 11, color: _muted.withOpacity(0.6))),
             ]),
           )
         else
@@ -1270,10 +1631,12 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   Widget _technicianCard(Map<String, dynamic> tech) {
+    final kind = (tech['directoryKind'] ?? 'technician').toString();
+    final isMaintenance = kind == 'maintenance';
     final name = tech['name']?.toString() ?? 'Sans nom';
     final email = tech['email']?.toString() ?? '';
     final phone = tech['phone']?.toString() ?? '';
-    final specialty = tech['specialty']?.toString() ?? 'Généraliste';
+    final specialty = tech['specialty']?.toString() ?? (isMaintenance ? 'Maintenance' : 'Généraliste');
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
@@ -1283,6 +1646,21 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
       ),
       child: InkWell(
         onTap: () {
+          if (isMaintenance) {
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => MaintenanceAgentDetailPage(
+                  member: {
+                    ...tech,
+                    'directoryKind': 'maintenance',
+                    'displayId': tech['maintenanceAgentId'] ?? tech['id'] ?? '',
+                  },
+                ),
+              ),
+            );
+            return;
+          }
           Navigator.push(context, MaterialPageRoute(
             builder: (_) => const TechnicianProfilePage(),
             settings: RouteSettings(arguments: {
@@ -1339,14 +1717,349 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     );
   }
 
+  String _maintenanceUiStatus(String raw) {
+    switch (raw.toUpperCase()) {
+      case 'PENDING':
+        return 'Planifiée';
+      case 'IN_PROGRESS':
+        return 'En cours';
+      case 'COMPLETED':
+        return 'Terminée';
+      default:
+        return raw.isEmpty ? 'Planifiée' : raw;
+    }
+  }
+
+  String _maintenanceApiStatus(String uiOrApi) {
+    switch (uiOrApi.toUpperCase()) {
+      case 'PLANIFIÉE':
+      case 'PLANIFIEE':
+      case 'PENDING':
+        return 'PENDING';
+      case 'EN COURS':
+      case 'IN_PROGRESS':
+        return 'IN_PROGRESS';
+      case 'TERMINÉE':
+      case 'TERMINEE':
+      case 'COMPLETED':
+        return 'COMPLETED';
+      default:
+        return uiOrApi.toUpperCase();
+    }
+  }
+
+  String _fmtDate(dynamic raw) {
+    if (raw == null) return '—';
+    final d = DateTime.tryParse(raw.toString());
+    if (d == null) return raw.toString();
+    final dd = d.day.toString().padLeft(2, '0');
+    final mm = d.month.toString().padLeft(2, '0');
+    final yyyy = d.year.toString();
+    return '$dd/$mm/$yyyy';
+  }
+
+  Future<void> _loadMaintenanceOrders() async {
+    setState(() {
+      _loadingMaintenance = true;
+      _maintenanceError = null;
+    });
+    try {
+      final all = await ApiService.getMaintenanceOrders();
+      final filtered = all.where((o) {
+        final mid = (o['machineId'] ?? '').toString();
+        return mid == _machineId || _acceptedMachineIds.contains(mid);
+      }).toList();
+      final mapped = filtered.map((o) {
+        final status = _maintenanceUiStatus((o['status'] ?? '').toString());
+        final typeRaw = (o['type'] ?? '').toString().trim();
+        final type = typeRaw.isEmpty ? 'Corrective' : typeRaw;
+        return <String, dynamic>{
+          'id': (o['id'] ?? '').toString(),
+          'type': type,
+          'priority': (o['priority'] ?? 'MEDIUM').toString().toUpperCase(),
+          'statusRaw': (o['status'] ?? 'PENDING').toString().toUpperCase(),
+          'status': status,
+          'date': _fmtDate(o['createdAt']),
+          'desc': (o['description'] ?? '').toString(),
+          'tech': (o['technicianId'] ?? 'Intervention').toString(),
+          'rootCause': (o['rootCause'] ?? '').toString(),
+          'actionTaken': (o['actionTaken'] ?? '').toString(),
+          'downtimeMinutes': o['downtimeMinutes'],
+          'closeNote': (o['closeNote'] ?? '').toString(),
+        };
+      }).toList();
+      if (!mounted) return;
+      setState(() {
+        _maintenanceOrders = mapped;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _maintenanceError = e.toString().replaceFirst('Exception: ', '');
+      });
+    } finally {
+      if (!mounted) return;
+      setState(() {
+        _loadingMaintenance = false;
+      });
+    }
+  }
+
+  Future<void> _showCreateCorrectiveDialog() async {
+    final descCtrl = TextEditingController();
+    final techCtrl = TextEditingController();
+    String priority = 'MEDIUM';
+
+    final created = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _panel2,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text('Nouvelle maintenance corrective', style: GoogleFonts.inter(color: _text, fontWeight: FontWeight.w800)),
+        content: SizedBox(
+          width: 430,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: descCtrl,
+                style: GoogleFonts.inter(color: _text),
+                maxLines: 3,
+                decoration: InputDecoration(
+                  labelText: 'Description panne',
+                  labelStyle: GoogleFonts.inter(color: _muted),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: techCtrl,
+                style: GoogleFonts.inter(color: _text),
+                decoration: InputDecoration(
+                  labelText: 'Technicien (optionnel)',
+                  labelStyle: GoogleFonts.inter(color: _muted),
+                ),
+              ),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                value: priority,
+                dropdownColor: _panel2,
+                style: GoogleFonts.inter(color: _text),
+                items: const [
+                  DropdownMenuItem(value: 'LOW', child: Text('LOW')),
+                  DropdownMenuItem(value: 'MEDIUM', child: Text('MEDIUM')),
+                  DropdownMenuItem(value: 'HIGH', child: Text('HIGH')),
+                  DropdownMenuItem(value: 'CRITICAL', child: Text('CRITICAL')),
+                ],
+                onChanged: (v) => priority = (v ?? 'MEDIUM'),
+                decoration: InputDecoration(
+                  labelText: 'Priorité',
+                  labelStyle: GoogleFonts.inter(color: _muted),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Annuler', style: GoogleFonts.inter(color: _muted)),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final desc = descCtrl.text.trim();
+              if (desc.isEmpty) return;
+              try {
+                final info = await ApiService.getMachineInfo(_machineId);
+                final companyId = (info['companyId'] ?? info['company_id'] ?? '').toString();
+                if (companyId.isEmpty) {
+                  throw Exception('CompanyId machine introuvable');
+                }
+                final payload = <String, dynamic>{
+                  'machineId': _machineId,
+                  'companyId': companyId,
+                  'description': desc,
+                  'priority': priority,
+                  'type': 'Corrective',
+                  if (techCtrl.text.trim().isNotEmpty) 'technicianId': techCtrl.text.trim(),
+                };
+                await ApiService.createMaintenanceOrder(payload);
+                if (!mounted) return;
+                Navigator.pop(ctx, true);
+              } catch (e) {
+                if (!ctx.mounted) return;
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  SnackBar(content: Text('Création impossible: $e')),
+                );
+              }
+            },
+            child: const Text('Créer'),
+          ),
+        ],
+      ),
+    );
+    if (created == true) {
+      await _loadMaintenanceOrders();
+    }
+  }
+
+  Future<void> _showCloseCorrectiveDialog(Map<String, dynamic> order) async {
+    final rootCauseCtrl = TextEditingController(text: (order['rootCause'] ?? '').toString());
+    final actionCtrl = TextEditingController(text: (order['actionTaken'] ?? '').toString());
+    final downtimeCtrl = TextEditingController(
+      text: order['downtimeMinutes'] == null ? '' : '${order['downtimeMinutes']}',
+    );
+    final noteCtrl = TextEditingController(text: (order['closeNote'] ?? '').toString());
+
+    final closed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: _panel2,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text('Clôture corrective', style: GoogleFonts.inter(color: _text, fontWeight: FontWeight.w800)),
+        content: SizedBox(
+          width: 430,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: rootCauseCtrl,
+                  style: GoogleFonts.inter(color: _text),
+                  maxLines: 2,
+                  decoration: InputDecoration(
+                    labelText: 'Cause racine *',
+                    labelStyle: GoogleFonts.inter(color: _muted),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: actionCtrl,
+                  style: GoogleFonts.inter(color: _text),
+                  maxLines: 3,
+                  decoration: InputDecoration(
+                    labelText: 'Action réalisée *',
+                    labelStyle: GoogleFonts.inter(color: _muted),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: downtimeCtrl,
+                  style: GoogleFonts.inter(color: _text),
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                    labelText: 'Durée arrêt (minutes)',
+                    labelStyle: GoogleFonts.inter(color: _muted),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: noteCtrl,
+                  style: GoogleFonts.inter(color: _text),
+                  maxLines: 2,
+                  decoration: InputDecoration(
+                    labelText: 'Note de clôture',
+                    labelStyle: GoogleFonts.inter(color: _muted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Annuler', style: GoogleFonts.inter(color: _muted)),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              final rootCause = rootCauseCtrl.text.trim();
+              final actionTaken = actionCtrl.text.trim();
+              if (rootCause.isEmpty || actionTaken.isEmpty) {
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(content: Text('Cause racine et action sont obligatoires.')),
+                );
+                return;
+              }
+              try {
+                final extra = <String, dynamic>{
+                  'rootCause': rootCause,
+                  'actionTaken': actionTaken,
+                  'closeNote': noteCtrl.text.trim(),
+                };
+                final d = int.tryParse(downtimeCtrl.text.trim());
+                if (d != null && d >= 0) {
+                  extra['downtimeMinutes'] = d;
+                }
+                await ApiService.updateMaintenanceOrderStatus(
+                  (order['id'] ?? '').toString(),
+                  'COMPLETED',
+                  extraPayload: extra,
+                );
+                if (!mounted) return;
+                Navigator.pop(ctx, true);
+              } catch (e) {
+                if (!ctx.mounted) return;
+                ScaffoldMessenger.of(ctx).showSnackBar(
+                  SnackBar(content: Text('Clôture impossible: $e')),
+                );
+              }
+            },
+            child: const Text('Clôturer'),
+          ),
+        ],
+      ),
+    );
+    if (closed == true) {
+      await _loadMaintenanceOrders();
+    }
+  }
+
+  Future<void> _openConfigureMaintenanceMan() async {
+    try {
+      final info = await ApiService.getMachineInfo(_machineId);
+      final companyId = (info['companyId'] ?? info['company_id'] ?? '').toString();
+      if (!mounted) return;
+      if (companyId.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('CompanyId machine introuvable.')),
+        );
+        return;
+      }
+      final ok = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AddMaintenanceAgentPage(
+            initialData: {
+              'clientId': companyId,
+              'machineIds': [_machineId],
+            },
+          ),
+        ),
+      );
+      if (ok == true && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Compte maintenance enregistré.')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Ouverture configuration impossible: $e')),
+      );
+    }
+  }
+
   Widget _maintenancePanel() {
-    final maintenanceList = <Map<String, String>>[
-      {'type': 'Préventive', 'date': '15/04/2026', 'status': 'Planifiée', 'desc': 'Inspection thermique programmée', 'tech': 'Auto'},
-      {'type': 'Corrective', 'date': '12/04/2026', 'status': 'Terminée', 'desc': 'Remplacement capteur pression', 'tech': 'Intervention'},
-      {'type': 'Prédictive', 'date': '10/04/2026', 'status': 'Terminée', 'desc': 'Analyse vibrations — seuil critique détecté par IA', 'tech': 'IA'},
-      {'type': 'Préventive', 'date': '05/04/2026', 'status': 'Terminée', 'desc': 'Lubrification paliers moteur', 'tech': 'Planifié'},
-      {'type': 'Corrective', 'date': '28/03/2026', 'status': 'Terminée', 'desc': 'Réparation fuite circuit hydraulique', 'tech': 'Urgence'},
-    ];
+    final maintenanceList = _maintenanceOrders.where((m) {
+      final s = (m['statusRaw'] ?? '').toString().toUpperCase();
+      final p = (m['priority'] ?? '').toString().toUpperCase();
+      final matchStatus = _maintenanceFilterStatus == 'ALL' || s == _maintenanceFilterStatus;
+      final matchPriority = _maintenanceFilterPriority == 'ALL' || p == _maintenanceFilterPriority;
+      return matchStatus && matchPriority;
+    }).toList();
+    final inProgressCount = maintenanceList
+        .where((m) => m['status'] == 'Planifiée' || m['status'] == 'En cours')
+        .length;
 
     return ListView(
       padding: const EdgeInsets.all(4),
@@ -1361,8 +2074,92 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
             decoration: BoxDecoration(color: _panel2, borderRadius: BorderRadius.circular(12)),
             child: Text('${maintenanceList.length}', style: GoogleFonts.inter(fontSize: 11, fontWeight: FontWeight.w700, color: _orange)),
           ),
+          const Spacer(),
+          IconButton(
+            tooltip: 'Rafraîchir',
+            onPressed: _loadingMaintenance ? null : _loadMaintenanceOrders,
+            icon: Icon(Icons.refresh_rounded, color: _muted.withOpacity(0.9)),
+          ),
+          ElevatedButton.icon(
+            onPressed: _showCreateCorrectiveDialog,
+            icon: const Icon(Icons.add_task_rounded, size: 16),
+            label: Text('Corrective', style: GoogleFonts.inter(fontWeight: FontWeight.w600)),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: _orange,
+              foregroundColor: Colors.black,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            ),
+          ),
+          if (ApiService.isSuperAdmin) ...[
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: _openConfigureMaintenanceMan,
+              icon: const Icon(Icons.engineering_rounded, size: 16),
+              label: Text('Maint. Man', style: GoogleFonts.inter(fontWeight: FontWeight.w600)),
+            ),
+          ],
         ]),
         const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                value: _maintenanceFilterStatus,
+                dropdownColor: _panel2,
+                style: GoogleFonts.inter(color: _text),
+                items: const [
+                  DropdownMenuItem(value: 'ALL', child: Text('Tous statuts')),
+                  DropdownMenuItem(value: 'PENDING', child: Text('Planifiée')),
+                  DropdownMenuItem(value: 'IN_PROGRESS', child: Text('En cours')),
+                  DropdownMenuItem(value: 'COMPLETED', child: Text('Terminée')),
+                ],
+                onChanged: (v) => setState(() => _maintenanceFilterStatus = v ?? 'ALL'),
+                decoration: InputDecoration(
+                  isDense: true,
+                  labelText: 'Filtre statut',
+                  labelStyle: GoogleFonts.inter(color: _muted.withOpacity(0.9), fontSize: 11),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                value: _maintenanceFilterPriority,
+                dropdownColor: _panel2,
+                style: GoogleFonts.inter(color: _text),
+                items: const [
+                  DropdownMenuItem(value: 'ALL', child: Text('Toutes priorités')),
+                  DropdownMenuItem(value: 'LOW', child: Text('LOW')),
+                  DropdownMenuItem(value: 'MEDIUM', child: Text('MEDIUM')),
+                  DropdownMenuItem(value: 'HIGH', child: Text('HIGH')),
+                  DropdownMenuItem(value: 'CRITICAL', child: Text('CRITICAL')),
+                ],
+                onChanged: (v) => setState(() => _maintenanceFilterPriority = v ?? 'ALL'),
+                decoration: InputDecoration(
+                  isDense: true,
+                  labelText: 'Filtre priorité',
+                  labelStyle: GoogleFonts.inter(color: _muted.withOpacity(0.9), fontSize: 11),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        if (_maintenanceError != null && _maintenanceError!.isNotEmpty) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: _red.withOpacity(0.08),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: _red.withOpacity(0.25)),
+            ),
+            child: Text(
+              'Chargement maintenance: $_maintenanceError',
+              style: GoogleFonts.inter(fontSize: 11, color: _red),
+            ),
+          ),
+        ],
         GridView.count(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
@@ -1372,11 +2169,22 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
           childAspectRatio: 2.8,
           children: [
             _maintenanceStat('Total', '${maintenanceList.length}', Icons.assignment_rounded, _cyan),
-            _maintenanceStat('En cours', '${maintenanceList.where((m) => m['status'] == 'Planifiée').length}', Icons.schedule_rounded, const Color(0xFFFFD54F)),
+            _maintenanceStat('En cours', '$inProgressCount', Icons.schedule_rounded, const Color(0xFFFFD54F)),
             _maintenanceStat('Terminées', '${maintenanceList.where((m) => m['status'] == 'Terminée').length}', Icons.check_circle_rounded, _green),
           ],
         ),
         const SizedBox(height: 14),
+        if (_loadingMaintenance)
+          const Center(child: Padding(padding: EdgeInsets.all(8), child: CircularProgressIndicator())),
+        if (!_loadingMaintenance && maintenanceList.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(color: _panel, borderRadius: BorderRadius.circular(12)),
+            child: Text(
+              'Aucun ordre corrective pour cette machine.',
+              style: GoogleFonts.inter(color: _muted),
+            ),
+          ),
         ...maintenanceList.map((m) => _maintenanceCard(m)),
       ],
     );
@@ -1401,8 +2209,9 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     );
   }
 
-  Widget _maintenanceCard(Map<String, String> m) {
-    final isActive = m['status'] == 'Planifiée';
+  Widget _maintenanceCard(Map<String, dynamic> m) {
+    final statusRaw = (m['statusRaw'] ?? '').toString().toUpperCase();
+    final isActive = statusRaw == 'PENDING' || statusRaw == 'IN_PROGRESS';
     final typeColor = m['type'] == 'Corrective' ? _red
         : m['type'] == 'Prédictive' ? const Color(0xFFB39DDB)
         : _cyan;
@@ -1435,26 +2244,32 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                   decoration: BoxDecoration(color: typeColor.withOpacity(0.12), borderRadius: BorderRadius.circular(4)),
-                  child: Text(m['type']!, style: GoogleFonts.spaceGrotesk(fontSize: 9, color: typeColor, fontWeight: FontWeight.w700)),
+                  child: Text((m['type'] ?? '').toString(), style: GoogleFonts.spaceGrotesk(fontSize: 9, color: typeColor, fontWeight: FontWeight.w700)),
                 ),
                 const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                   decoration: BoxDecoration(color: (isActive ? _orange : _green).withOpacity(0.12), borderRadius: BorderRadius.circular(4)),
-                  child: Text(m['status']!, style: GoogleFonts.spaceGrotesk(fontSize: 9, color: isActive ? _orange : _green, fontWeight: FontWeight.w700)),
+                  child: Text((m['status'] ?? '').toString(), style: GoogleFonts.spaceGrotesk(fontSize: 9, color: isActive ? _orange : _green, fontWeight: FontWeight.w700)),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(color: _panel3, borderRadius: BorderRadius.circular(4)),
+                  child: Text((m['priority'] ?? 'MEDIUM').toString(), style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _muted, fontWeight: FontWeight.w700)),
                 ),
               ]),
               const SizedBox(height: 5),
-              Text(m['desc']!, style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w600, color: _text)),
+              Text((m['desc'] ?? '').toString(), style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.w600, color: _text)),
               const SizedBox(height: 3),
               Row(children: [
                 Icon(Icons.calendar_today_rounded, size: 10, color: _muted.withOpacity(0.5)),
                 const SizedBox(width: 4),
-                Text(m['date']!, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted.withOpacity(0.7))),
+                Text((m['date'] ?? '—').toString(), style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted.withOpacity(0.7))),
                 const SizedBox(width: 12),
                 Icon(Icons.label_rounded, size: 10, color: _muted.withOpacity(0.5)),
                 const SizedBox(width: 4),
-                Text(m['tech']!, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted.withOpacity(0.7))),
+                Text((m['tech'] ?? '—').toString(), style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted.withOpacity(0.7))),
               ]),
             ])),
             const Icon(Icons.chevron_right_rounded, size: 20, color: _panel3),
@@ -1464,8 +2279,9 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     );
   }
 
-  void _showMaintenanceDetail(Map<String, String> m) {
-    final isActive = m['status'] == 'Planifiée';
+  void _showMaintenanceDetail(Map<String, dynamic> m) {
+    final statusRaw = (m['statusRaw'] ?? '').toString().toUpperCase();
+    final isActive = statusRaw == 'PENDING' || statusRaw == 'IN_PROGRESS';
     final typeColor = m['type'] == 'Corrective' ? _red
         : m['type'] == 'Prédictive' ? const Color(0xFFB39DDB)
         : _cyan;
@@ -1482,22 +2298,51 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
         content: SizedBox(
           width: 420,
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            _detailRow('Type', m['type']!, typeColor),
-            _detailRow('Statut', m['status']!, isActive ? _orange : _green),
-            _detailRow('Date', m['date']!, _text),
-            _detailRow('Description', m['desc']!, _text),
-            _detailRow('Source', m['tech']!, _muted),
+            _detailRow('Type', (m['type'] ?? '').toString(), typeColor),
+            _detailRow('Statut', (m['status'] ?? '').toString(), isActive ? _orange : _green),
+            _detailRow('Date', (m['date'] ?? '—').toString(), _text),
+            _detailRow('Description', (m['desc'] ?? '').toString(), _text),
+            _detailRow('Source', (m['tech'] ?? '').toString(), _muted),
+            _detailRow('Priorité', (m['priority'] ?? 'MEDIUM').toString(), _muted),
             const SizedBox(height: 16),
-            if (isActive)
+            if (statusRaw == 'PENDING')
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton.icon(
-                  onPressed: () => Navigator.pop(ctx),
+                  onPressed: () async {
+                    try {
+                      await ApiService.updateMaintenanceOrderStatus(
+                        (m['id'] ?? '').toString(),
+                        'IN_PROGRESS',
+                      );
+                      if (!mounted) return;
+                      Navigator.pop(ctx);
+                      await _loadMaintenanceOrders();
+                    } catch (e) {
+                      if (!ctx.mounted) return;
+                      ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text('Action impossible: $e')));
+                    }
+                  },
+                  icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                  label: Text('Démarrer intervention', style: GoogleFonts.inter(fontWeight: FontWeight.w600)),
+                  style: ElevatedButton.styleFrom(backgroundColor: _orange, foregroundColor: Colors.black, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)), padding: const EdgeInsets.symmetric(vertical: 12)),
+                ),
+              ),
+            if (statusRaw == 'IN_PROGRESS') ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: () async {
+                    Navigator.pop(ctx);
+                    await _showCloseCorrectiveDialog(m);
+                  },
                   icon: const Icon(Icons.check_circle_rounded, size: 16),
-                  label: Text('Marquer comme terminée', style: GoogleFonts.inter(fontWeight: FontWeight.w600)),
+                  label: Text('Clôturer corrective', style: GoogleFonts.inter(fontWeight: FontWeight.w600)),
                   style: ElevatedButton.styleFrom(backgroundColor: _green, foregroundColor: Colors.black, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)), padding: const EdgeInsets.symmetric(vertical: 12)),
                 ),
               ),
+            ],
           ]),
         ),
         actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text('Fermer', style: GoogleFonts.inter(color: _muted)))],
@@ -1516,158 +2361,216 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
   }
 
   Widget _aiPanel() {
-    return SizedBox(
-      height: 640,
+    final msg = _iaMessagePanneSiApplicable();
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 240),
       child: Container(
-      decoration: BoxDecoration(
-        color: _panel2,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white10),
-        boxShadow: [
-          BoxShadow(
-            color: _riskColor.withOpacity(0.12),
-            blurRadius: 24,
-            spreadRadius: 0.5,
+        decoration: BoxDecoration(
+          color: _panel2,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.white.withOpacity(0.06)),
+          boxShadow: [
+            BoxShadow(
+              color: _riskColor.withOpacity(0.1),
+              blurRadius: 28,
+              spreadRadius: 0.5,
+            ),
+          ],
+        ),
+        padding: const EdgeInsets.all(18),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final fillH = constraints.maxHeight;
+            final minScrollH = fillH.isFinite && fillH > 0 ? fillH : 0.0;
+            return SingleChildScrollView(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: minScrollH),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Icon(Icons.psychology_rounded, color: _orange, size: 24),
+                        const SizedBox(width: 10),
+                        Text(
+                          'ANALYSE I.A.',
+                          style: GoogleFonts.spaceGrotesk(fontSize: 12, fontWeight: FontWeight.w900, color: _text, letterSpacing: 1.2),
+                        ),
+                        const Spacer(),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: _riskColor.withOpacity(0.15),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: _riskColor.withOpacity(0.45)),
+                          ),
+                          child: Text(
+                            _iaProbPanne >= 70 ? 'CRITIQUE' : (_iaProbPanne >= 40 ? 'SURVEILLANCE' : 'NOMINAL'),
+                            style: GoogleFonts.spaceGrotesk(fontSize: 8, color: _riskColor, fontWeight: FontWeight.w800, letterSpacing: 1),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Probabilité de panne moteur',
+                      style: GoogleFonts.inter(fontSize: 10, color: _muted.withOpacity(0.88)),
+                    ),
+                    const SizedBox(height: 14),
+                    Center(
+                      child: SizedBox(
+                        width: 168,
+                        height: 168,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            CircularProgressIndicator(value: 1, strokeWidth: 8, color: _panel3),
+                            CircularProgressIndicator(
+                              value: (_iaProbPanne / 100).clamp(0.0, 1.0),
+                              strokeWidth: 10,
+                              color: _riskColor,
+                            ),
+                            Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '$_iaProbPanne%',
+                                    style: GoogleFonts.spaceGrotesk(
+                                      fontSize: 40,
+                                      fontWeight: FontWeight.w900,
+                                      color: _riskColor,
+                                      letterSpacing: -1,
+                                    ),
+                                  ),
+                                  Text(
+                                    _riskLabelFr,
+                                    style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted, letterSpacing: 1),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: _panel,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.white.withOpacity(0.07)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'TYPE DE PANNE',
+                            style: GoogleFonts.spaceGrotesk(
+                              fontSize: 9,
+                              color: _muted.withOpacity(0.8),
+                              letterSpacing: 1.1,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _iaPanneType.isEmpty ? '—' : _iaPanneType,
+                            style: GoogleFonts.inter(fontSize: 16, fontWeight: FontWeight.w800, color: _text, height: 1.2),
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            _iaHorizonJoursLine(),
+                            style: GoogleFonts.inter(fontSize: 12, color: _cyan.withOpacity(0.95), fontWeight: FontWeight.w600, height: 1.3),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (msg != null) ...[
+                      const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: _panel,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: _riskColor.withOpacity(0.4)),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(_iaAdviceIcon, size: 18, color: _riskColor),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                msg,
+                                style: GoogleFonts.inter(
+                                  fontSize: 13,
+                                  color: _text,
+                                  height: 1.35,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (_scenarioExplanation.isNotEmpty && msg != null && _iaProbPanne >= kPanneUiProbMin) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        _scenarioExplanation,
+                        style: GoogleFonts.inter(fontSize: 10, height: 1.3, color: _muted.withOpacity(0.9)),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    if (_machineStopped) _machineStoppedBanner(),
+                    if (_machineStopped) const SizedBox(height: 8),
+                    if (_requiresStop && !_machineStopped) _stopAlertBanner(),
+                    if (_canEditIaMotorProfile) ...[
+                      const SizedBox(height: 12),
+                      _adminIaMotorCard(),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _historyTabBody() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => setState(() => _sideTab = 'dashboard'),
+              icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 14, color: _orange),
+              label: Text(
+                'Retour au terminal',
+                style: GoogleFonts.spaceGrotesk(color: _orange, fontWeight: FontWeight.w800, fontSize: 11, letterSpacing: 0.6),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: SingleChildScrollView(
+              child: _historyPanel(),
+            ),
           ),
         ],
       ),
-      padding: const EdgeInsets.all(18),
-      child: LayoutBuilder(
-        builder: (context, constraints) => SingleChildScrollView(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: constraints.maxHeight),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-          Row(children: [
-            Container(width: 3, height: 22, color: _orange),
-            const SizedBox(width: 8),
-            Text('ANALYSE IA PRÉDICTIVE', style: GoogleFonts.inter(fontSize: 26, fontWeight: FontWeight.w900, color: _text)),
-          ]),
-          const SizedBox(height: 18),
-          Center(
-            child: SizedBox(
-              width: 180,
-              height: 180,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  CircularProgressIndicator(value: 1, strokeWidth: 8, color: _panel3),
-                  CircularProgressIndicator(value: (_iaProbPanne / 100).clamp(0.0, 1.0), strokeWidth: 10, color: _riskColor),
-                  Center(
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      Text('$_iaProbPanne%', style: GoogleFonts.inter(fontSize: 44, fontWeight: FontWeight.w900, color: _riskColor)),
-                      Text(_riskLabelFr, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted, letterSpacing: 1.1)),
-                    ]),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(color: _panel, borderRadius: BorderRadius.circular(10)),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text('TRAJECTOIRE DE RISQUE', style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted, letterSpacing: 1.2)),
-                    const Spacer(),
-                    Text('${_iaProbPanne}% actuel', style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _riskColor, fontWeight: FontWeight.w700)),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  height: 70,
-                  width: double.infinity,
-                  child: CustomPaint(
-                    painter: _RiskTrendPainter(
-                      values: _riskHistory.isEmpty ? [10, 14, 18, 22, 35] : _riskHistory,
-                      lineColor: _riskColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-          if (_machineStopped) _machineStoppedBanner(),
-          if (_machineStopped) const SizedBox(height: 10),
-          if (_requiresStop && !_machineStopped) _stopAlertBanner(),
-          if (_requiresStop && !_machineStopped) const SizedBox(height: 10),
-          _kpiRow('Niveau', _iaNiveau),
-          _kpiRow('Type de panne', _iaPanneType),
-          _kpiRow('Type moteur (IA)', _machineIaMotorType),
-          _kpiRow('RUL / horizon', _rulKpiLabel()),
-          if (_canEditIaMotorProfile) ...[
-            const SizedBox(height: 12),
-            _adminIaMotorCard(),
-          ],
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: () {},
-              icon: const Icon(Icons.construction),
-              label: Text(
-                _iaProbPanne >= 70
-                    ? 'Planifier maintenance immediate'
-                    : 'Planifier controle preventif',
-                textAlign: TextAlign.center,
-                style: GoogleFonts.spaceGrotesk(fontWeight: FontWeight.w700, letterSpacing: 0.4, fontSize: 12),
-              ),
-              style: ElevatedButton.styleFrom(backgroundColor: _orange, foregroundColor: const Color(0xFF341100), padding: const EdgeInsets.symmetric(vertical: 14)),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: _panel,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: _riskColor.withOpacity(0.35)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(_iaAdviceIcon, size: 16, color: _riskColor),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Message IA',
-                      style: GoogleFonts.spaceGrotesk(
-                        fontSize: 11,
-                        letterSpacing: 0.8,
-                        color: _riskColor,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  _iaAdviceMessage,
-                  style: GoogleFonts.inter(
-                    fontSize: 14,
-                    color: _text,
-                    height: 1.4,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ],
-            ),
-          ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
     );
   }
 
@@ -1677,19 +2580,21 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
       decoration: BoxDecoration(
         color: _panel2,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white10),
+        border: Border.all(color: Colors.white.withOpacity(0.06)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
           Row(
             children: [
               Text(
                 'HISTORIQUE DES VALEURS',
                 style: GoogleFonts.spaceGrotesk(
-                  color: _orangeLight,
-                  fontWeight: FontWeight.w700,
+                  color: _orange,
+                  fontWeight: FontWeight.w800,
                   letterSpacing: 1.2,
+                  fontSize: 11,
                 ),
               ),
               const Spacer(),
@@ -1699,65 +2604,73 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
                     _historyFuture = ApiService.getTelemetryHistory(_machineId, limit: 20);
                   });
                 },
-                child: const Text('Actualiser'),
+                child: Text('Actualiser', style: GoogleFonts.spaceGrotesk(color: _orange, fontWeight: FontWeight.w700, fontSize: 11)),
               ),
             ],
           ),
           const SizedBox(height: 8),
-          FutureBuilder<List<Map<String, dynamic>>>(
-            future: _historyFuture,
-            builder: (context, snapshot) {
-              if (snapshot.connectionState == ConnectionState.waiting) {
-                return const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          SizedBox(
+            height: 240,
+            child: FutureBuilder<List<Map<String, dynamic>>>(
+              future: _historyFuture,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(child: CircularProgressIndicator(strokeWidth: 2, color: _orange));
+                }
+                if (snapshot.hasError) {
+                  return Text(
+                    'Erreur historique',
+                    style: GoogleFonts.inter(color: _red),
+                  );
+                }
+                final rows = snapshot.data ?? const <Map<String, dynamic>>[];
+                if (rows.isEmpty) {
+                  return Center(
+                    child: Text(
+                      'Aucune donnée historique.',
+                      style: GoogleFonts.inter(color: _muted),
+                    ),
+                  );
+                }
+                return Scrollbar(
+                  thumbVisibility: true,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.vertical,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        headingTextStyle: GoogleFonts.spaceGrotesk(color: _muted, fontSize: 10, fontWeight: FontWeight.w700),
+                        dataTextStyle: GoogleFonts.inter(color: _text, fontSize: 11),
+                        columns: const [
+                          DataColumn(label: Text('Heure')),
+                          DataColumn(label: Text('Temp °C')),
+                          DataColumn(label: Text('Pression')),
+                          DataColumn(label: Text('Puissance')),
+                          DataColumn(label: Text('Risque IA %')),
+                        ],
+                        rows: rows.map((m) {
+                          final ts = (m['createdAt'] ?? '').toString();
+                          final t = _formatTimestamp(ts);
+                          final temp = _toDouble(m['temperature'] ?? m['thermal']);
+                          final pressure = _toDouble(m['pressure']);
+                          final power = _toDouble(m['power']);
+                          final riskRaw = m['prob_panne'] ?? m['panne_probability'] ?? m['scenarioProbPanne'] ?? 0;
+                          final riskNum = riskRaw is num ? riskRaw.toDouble() : double.tryParse(riskRaw.toString()) ?? 0;
+                          final risk = riskNum <= 1 ? (riskNum * 100) : riskNum;
+                          return DataRow(cells: [
+                            DataCell(Text(t)),
+                            DataCell(Text(temp.toStringAsFixed(1))),
+                            DataCell(Text(pressure.toStringAsFixed(2))),
+                            DataCell(Text(power.toStringAsFixed(2))),
+                            DataCell(Text(risk.toStringAsFixed(0))),
+                          ]);
+                        }).toList(),
+                      ),
+                    ),
+                  ),
                 );
-              }
-              if (snapshot.hasError) {
-                return Text(
-                  'Erreur historique',
-                  style: GoogleFonts.inter(color: _red),
-                );
-              }
-              final rows = snapshot.data ?? const <Map<String, dynamic>>[];
-              if (rows.isEmpty) {
-                return Text(
-                  'Aucune donnée historique.',
-                  style: GoogleFonts.inter(color: _muted),
-                );
-              }
-              return SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  headingTextStyle: GoogleFonts.spaceGrotesk(color: _muted, fontSize: 11),
-                  dataTextStyle: GoogleFonts.inter(color: _text, fontSize: 12),
-                  columns: const [
-                    DataColumn(label: Text('Heure')),
-                    DataColumn(label: Text('Temp °C')),
-                    DataColumn(label: Text('Pression')),
-                    DataColumn(label: Text('Puissance')),
-                    DataColumn(label: Text('Risque IA %')),
-                  ],
-                  rows: rows.map((m) {
-                    final ts = (m['createdAt'] ?? '').toString();
-                    final t = _formatTimestamp(ts);
-                    final temp = _toDouble(m['temperature'] ?? m['thermal']);
-                    final pressure = _toDouble(m['pressure']);
-                    final power = _toDouble(m['power']);
-                    final riskRaw = m['prob_panne'] ?? m['panne_probability'] ?? m['scenarioProbPanne'] ?? 0;
-                    final riskNum = riskRaw is num ? riskRaw.toDouble() : double.tryParse(riskRaw.toString()) ?? 0;
-                    final risk = riskNum <= 1 ? (riskNum * 100) : riskNum;
-                    return DataRow(cells: [
-                      DataCell(Text(t)),
-                      DataCell(Text(temp.toStringAsFixed(1))),
-                      DataCell(Text(pressure.toStringAsFixed(2))),
-                      DataCell(Text(power.toStringAsFixed(2))),
-                      DataCell(Text(risk.toStringAsFixed(0))),
-                    ]);
-                  }).toList(),
-                ),
-              );
-            },
+              },
+            ),
           ),
         ],
       ),
@@ -1808,6 +2721,11 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
           Text(
             'Le modèle reçoit ce type (embedding) et la calibration RUL pour l\'affichage en heures.',
             style: GoogleFonts.inter(fontSize: 11, color: _muted, height: 1.35),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Type actif (télémétrie) : $_machineIaMotorType',
+            style: GoogleFonts.inter(fontSize: 10, color: _cyan.withOpacity(0.9), fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 10),
           Text('Famille IA', style: GoogleFonts.spaceGrotesk(fontSize: 9, color: _muted)),
@@ -1878,18 +2796,6 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
                   : Text('Enregistrer profil IA', style: GoogleFonts.inter(fontWeight: FontWeight.w800)),
             ),
           ),
-        ],
-      ),
-    );
-  }
-
-  Widget _kpiRow(String k, String v) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Row(
-        children: [
-          Expanded(child: Text(k, style: GoogleFonts.spaceGrotesk(fontSize: 10, color: _muted, letterSpacing: 1.2))),
-          Text(v, style: GoogleFonts.inter(fontSize: 13, color: _text, fontWeight: FontWeight.w700)),
         ],
       ),
     );
@@ -1981,20 +2887,21 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
     ];
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       decoration: BoxDecoration(
         color: _panel,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.white10),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
       ),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Text(
-          logs.join('   •   '),
-          style: GoogleFonts.spaceGrotesk(
-            fontSize: 10,
-            letterSpacing: 0.6,
-            color: _muted.withOpacity(0.85),
+          logs.join('   ·   '),
+          style: GoogleFonts.inter(
+            fontSize: 12,
+            letterSpacing: 0.2,
+            color: _text.withOpacity(0.78),
+            fontWeight: FontWeight.w500,
           ),
         ),
       ),
@@ -2003,49 +2910,4 @@ class _MachineDetailPageState extends State<MachineDetailPage> {
 
   String _hhmmss(DateTime d) =>
       '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}:${d.second.toString().padLeft(2, '0')}';
-}
-
-class _RiskTrendPainter extends CustomPainter {
-  final List<double> values;
-  final Color lineColor;
-  const _RiskTrendPainter({required this.values, required this.lineColor});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (values.length < 2) return;
-    final minV = values.reduce((a, b) => a < b ? a : b);
-    final maxV = values.reduce((a, b) => a > b ? a : b);
-    final range = (maxV - minV).abs() < 0.001 ? 1.0 : (maxV - minV);
-    final dx = size.width / (values.length - 1);
-
-    final path = Path();
-    for (int i = 0; i < values.length; i++) {
-      final x = i * dx;
-      final norm = (values[i] - minV) / range;
-      final y = size.height - (norm * (size.height - 8)) - 4;
-      if (i == 0) {
-        path.moveTo(x, y);
-      } else {
-        path.lineTo(x, y);
-      }
-    }
-
-    final linePaint = Paint()
-      ..color = lineColor
-      ..strokeWidth = 2.5
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-    canvas.drawPath(path, linePaint);
-
-    final lastX = (values.length - 1) * dx;
-    final lastNorm = (values.last - minV) / range;
-    final lastY = size.height - (lastNorm * (size.height - 8)) - 4;
-    canvas.drawCircle(Offset(lastX, lastY), 3.5, Paint()..color = lineColor);
-  }
-
-  @override
-  bool shouldRepaint(covariant _RiskTrendPainter oldDelegate) {
-    return oldDelegate.values != values || oldDelegate.lineColor != lineColor;
-  }
 }

@@ -8,7 +8,35 @@ Service Python FastAPI qui expose le modele de maintenance predictive.
 python -m pip install -r "iot-backend/ai_service/requirements.txt"
 ```
 
-## 2) Variables optionnelles
+## 2) Mode tabulaire (XGBoost + Isolation Forest, dataset AI4I)
+
+1. Télécharger `ai4i2020.csv` (ex. [UCI](https://archive.ics.uci.edu/ml/machine-learning-databases/00601/ai4i2020.csv)) et le placer sous `iot-backend/ai4i2020.csv` ou passer `--csv` au script.
+2. Entraîner les artefacts :
+
+```bash
+cd <racine_du_repo>
+python modele_moteur_ia_inspect/train_tabular.py --csv iot-backend/ai4i2020.csv
+```
+
+Après chaque ré-entraînement, régénérer les exemples pour `POST /api/predict` :
+
+```bash
+python modele_moteur_ia_inspect/pick_predict_examples.py
+```
+
+(cible par défaut `iot-backend/examples_predict_tabular.json`.)
+
+3. Lancer l’inférence en mode tabulaire (sans charger le LSTM) :
+
+```powershell
+$env:USE_TABULAR="1"
+cd "iot-backend/ai_service"
+uvicorn inference_api:app --host 0.0.0.0 --port 5000
+```
+
+Variables : `USE_TABULAR=1`, optionnel `TABULAR_ARTIFACTS_DIR` (défaut : `modele_moteur_ia_inspect/models_tabular`).
+
+## 3) Variables optionnelles (LSTM)
 
 - `MODEL_ARTIFACTS_DIR`: dossier contenant:
   - `best_model_v2.keras`
@@ -24,20 +52,20 @@ Exemple PowerShell:
 $env:MODEL_ARTIFACTS_DIR="C:\Users\ASUS\Desktop\dali_pfe\modele_moteur_ia_inspect\models_v2_step4"
 ```
 
-## 3) Demarrer le service IA
+## 4) Demarrer le service IA (LSTM par défaut)
 
 ```bash
 cd "iot-backend/ai_service"
 uvicorn inference_api:app --host 0.0.0.0 --port 5000
 ```
 
-## 4) Demarrer le backend Node
+## 5) Demarrer le backend Node
 
 ```bash
 npm start
 ```
 
-## 5) Tester prediction
+## 6) Tester prediction
 
 POST `http://localhost:3001/api/predict`
 

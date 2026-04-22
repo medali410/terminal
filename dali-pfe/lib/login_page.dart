@@ -323,6 +323,11 @@ class _LoginPageState extends State<LoginPage> {
                                                   '/technician-profile',
                                                   arguments: args,
                                                 );
+                                              } else if (role == 'maintenance') {
+                                                Navigator.pushReplacementNamed(
+                                                  context,
+                                                  '/maintenance-dashboard',
+                                                );
                                               } else {
                                                 final clientName = response['name'] ?? 'Enterprise Corp';
                                                 final clientId = response['clientId'] ?? response['id'] ?? '';
@@ -413,6 +418,24 @@ class _LoginPageState extends State<LoginPage> {
                                         ),
                                       ),
                                     ],
+                                  ),
+                                  const SizedBox(height: 10),
+                                  TextButton.icon(
+                                    onPressed: () {
+                                      Navigator.pushReplacementNamed(
+                                        context,
+                                        '/maintenance-login',
+                                      );
+                                    },
+                                    icon: const Icon(Icons.engineering_rounded, size: 16),
+                                    label: Text(
+                                      'ACCÈS MAINTENANCE',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 1.1,
+                                      ),
+                                    ),
                                   ),
 
                                   const SizedBox(height: 48),

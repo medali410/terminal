@@ -63,6 +63,7 @@ class _ClientDashboardPageState extends State<ClientDashboardPage>
   final Map<String, double> _realtimeVibrations = {};
   final Map<String, double> _realtimeFrictions = {};
   final Map<String, double> _realtimePressures = {};
+  Timer? _controlTicker;
 
   double _toDouble(dynamic value, [double fallback = 0.0]) {
     if (value == null) return fallback;
@@ -85,6 +86,9 @@ class _ClientDashboardPageState extends State<ClientDashboardPage>
     _refreshMachines();
     _initSocket();
     _initRenderers();
+    _controlTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   Future<void> _initRenderers() async {
@@ -117,6 +121,7 @@ class _ClientDashboardPageState extends State<ClientDashboardPage>
 
   @override
   void dispose() {
+    _controlTicker?.cancel();
     _shimmerController.dispose();
     _endCallLocally();
     _localRenderer.dispose();
@@ -125,9 +130,17 @@ class _ClientDashboardPageState extends State<ClientDashboardPage>
     super.dispose();
   }
 
+  String _formatElapsed(Duration d) {
+    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final hh = (total ~/ 3600).toString().padLeft(2, '0');
+    final mm = ((total % 3600) ~/ 60).toString().padLeft(2, '0');
+    final ss = (total % 60).toString().padLeft(2, '0');
+    return '$hh:$mm:$ss';
+  }
+
   void _initSocket() {
     debugPrint('🔌 ClientDashboard: Initialisation Socket.io');
-    _socket = IO.io('http://localhost:3001', <String, dynamic>{
+    _socket = IO.io(ApiService.socketBaseUrl, <String, dynamic>{
       'transports': ['websocket'],
       'autoConnect': true,
     });
@@ -1739,6 +1752,11 @@ class _ClientDashboardPageState extends State<ClientDashboardPage>
   Widget _buildMachineDashboardItem(Map<String, dynamic> m, bool isDesktop) {
     final isAlert = (m['alerts'] ?? 0) > 0;
     final machineRealtimeId = (m['machineId'] ?? m['id'] ?? m['_id'] ?? '').toString();
+    final controlBy = (m['maintenanceControlBy'] ?? '').toString().trim();
+    final controlActive = m['maintenanceControlActive'] == true;
+    final controlStartedAt = DateTime.tryParse((m['maintenanceControlStartedAt'] ?? '').toString());
+    final isUnderControl = controlActive && controlStartedAt != null;
+    final elapsed = isUnderControl ? DateTime.now().difference(controlStartedAt!) : Duration.zero;
     return Container(
       padding: const EdgeInsets.all(24),
       decoration: BoxDecoration(
@@ -1822,6 +1840,42 @@ class _ClientDashboardPageState extends State<ClientDashboardPage>
           if (isAlert) ...[
             const SizedBox(height: 16),
             _buildDiagnosticBanner(),
+          ],
+          if (isUnderControl) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: _secondary.withOpacity(0.09),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: _secondary.withOpacity(0.35)),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.engineering_rounded, color: _secondary, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Maintenance en contrôle${controlBy.isNotEmpty ? ' · $controlBy' : ''}',
+                      style: GoogleFonts.inter(
+                        color: _onSurface,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    'Temps contrôle: ${_formatElapsed(elapsed)}',
+                    style: GoogleFonts.spaceGrotesk(
+                      color: _secondary,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ],
       ),

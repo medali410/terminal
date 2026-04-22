@@ -12,6 +12,8 @@ import 'machine_team_page.dart';
 import 'machine_detail_ai_page.dart';
 import 'message_equipe_page.dart';
 import 'conception_observatory_page.dart';
+import 'maintenance_login_page.dart';
+import 'maintenance_dashboard_page.dart';
 
 final GlobalKey<NavigatorState> _rootNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -34,12 +36,23 @@ class _SessionEntryState extends State<SessionEntry> {
     if (_redirectScheduled) return;
     final role = (ApiService.savedUserRole ?? '').toLowerCase();
     final token = ApiService.authToken ?? '';
-    if (token.isEmpty || role != 'conception') return;
-    _redirectScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      Navigator.of(context).pushReplacementNamed('/conception-observatory');
-    });
+    if (token.isEmpty) return;
+    if (role == 'conception') {
+      _redirectScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        Navigator.of(context).pushReplacementNamed('/conception-observatory');
+      });
+      return;
+    }
+    if (role == 'maintenance') {
+      _redirectScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        Navigator.of(context).pushReplacementNamed('/maintenance-dashboard');
+      });
+      return;
+    }
   }
 
   @override
@@ -98,6 +111,8 @@ class MyApp extends StatelessWidget {
         '/team': (context) => const ProjectTeamPage(),
         '/technician-profile': (context) => const TechnicianProfilePage(),
         '/conception-observatory': (context) => const ConceptionObservatoryPage(),
+        '/maintenance-login': (context) => const MaintenanceLoginPage(),
+        '/maintenance-dashboard': (context) => const MaintenanceDashboardPage(),
         '/add-technician': (context) => const AddTechnicianPage(),
         '/machine-team': (context) => const MachineTeamPage(),
         '/machine-detail': (context) =>
